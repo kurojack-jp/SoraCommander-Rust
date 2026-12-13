@@ -1,0 +1,25 @@
+/target/
+__pycache__/
+
+
+# Local build and test output
+/dist/
+/temp/
+/.venv/
+/tests/real_mcp/
+*.pyc
+*.log
+
+# Local configuration and credentials
+/.config/
+/allowed-roots.txt
+/language.txt
+/tasks.json
+/sora-next.yaml
+.env
+.env.*
+*.env
+*.key
+*.pem
+*.p12
+*.pfx

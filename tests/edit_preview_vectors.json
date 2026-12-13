@@ -1,0 +1,37 @@
+[
+  {
+    "kind": "create",
+    "path": "D:\\PreviewFixture\\src\\example.txt",
+    "content": "\u65e5\u672c\r\nfinal",
+    "expected": {
+      "status": "PREVIEW_ONLY",
+      "operation": "create",
+      "path": "D:\\PreviewFixture\\src\\example.txt",
+      "bytes": 13,
+      "new_sha256": "e61ecc8958e9d9f636c15cfc64b2406958fe71682bd01750744d8401828caf29",
+      "diff": "--- absent\n+++ proposed\n@@ -0,0 +1,2 @@\n+\u65e5\u672c\r\n+final",
+      "full_escaped_review": "{\n  \"operation\": \"propose creating exactly ONE absent source file\",\n  \"path\": \"D:\\\\PreviewFixture\\\\src\\\\example.txt\",\n  \"new_sha256\": \"e61ecc8958e9d9f636c15cfc64b2406958fe71682bd01750744d8401828caf29\",\n  \"content\": \"\\u65e5\\u672c\\r\\nfinal\"\n}",
+      "creation_authorized": false
+    }
+  },
+  {
+    "kind": "patch",
+    "path": "D:\\PreviewFixture\\src\\example.txt",
+    "before": "a\r\n\u65e5\u672c\r\n\u7d42",
+    "old": "\u65e5\u672c",
+    "new": "\ud83c\udf1f",
+    "sha": "ea170e744d64ce94672e5a19d0d70a969cf584512c1dd92c38793408267681bd",
+    "expected": {
+      "status": "PREVIEW_ONLY",
+      "operation": "replace_literal_once",
+      "path": "D:\\PreviewFixture\\src\\example.txt",
+      "old_sha256": "ea170e744d64ce94672e5a19d0d70a969cf584512c1dd92c38793408267681bd",
+      "new_sha256": "d3c1540f83b6d05097c903aa26b537f958c41c574f60b9c0fd7865a1d4ab0804",
+      "changed": true,
+      "diff": "--- current\n+++ proposed\n@@ -1,3 +1,3 @@\n a\r\n-\u65e5\u672c\r\n+\ud83c\udf1f\r\n \u7d42",
+      "complete_escaped_review": "{\n  \"operation\": \"preview one existing source change; NOT authorized\",\n  \"path\": \"D:\\\\PreviewFixture\\\\src\\\\example.txt\",\n  \"old_sha256\": \"ea170e744d64ce94672e5a19d0d70a969cf584512c1dd92c38793408267681bd\",\n  \"new_sha256\": \"d3c1540f83b6d05097c903aa26b537f958c41c574f60b9c0fd7865a1d4ab0804\",\n  \"anchor_before\": \"\\u65e5\\u672c\",\n  \"anchor_after\": \"\\ud83c\\udf1f\",\n  \"diff\": \"--- current\\n+++ proposed\\n@@ -1,3 +1,3 @@\\n a\\r\\n-\\u65e5\\u672c\\r\\n+\\ud83c\\udf1f\\r\\n \\u7d42\"\n}",
+      "creation_authorized": false,
+      "write_authorized": false
+    }
+  }
+]

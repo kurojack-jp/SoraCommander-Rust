@@ -1,0 +1,276 @@
+use super::{Environment, Input, Roots, Startup, WindowLanguage, edit_pilot_root};
+use std::{
+    collections::HashSet,
+    io::{self, BufReader, ErrorKind, Read, Write},
+    os::windows::io::AsRawHandle,
+    path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex, MutexGuard, mpsc},
+    thread,
+};
+use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, GetConsoleMode, SetConsoleCtrlHandler};
+
+use crate::{
+    broker_link::{OwnerEvidence, PipeError},
+    broker_policy::BrokerPolicy,
+    broker_runner::{ConsoleError, JobManager, JournalDrain, list_unknown, resolve_unknown},
+    broker_server::{BrokerServer, ServerError},
+    broker_service::BrokerService,
+    doctor::{Language, configured_language},
+    launch_ledger::{LEDGER_NAME, LaunchLedger, LedgerError},
+    owner_review::{OwnerReview, PendingReviews},
+    owner_storage::{LeaseError, OwnerLease, StorageError, ensure_owner_storage},
+    read_files::{CommandRoots, allowed_roots_config::AllowedRootsConfig},
+    session_journal::{JournalError, SessionJournal},
+    windows_broker_identity::local_owner_evidence,
+    windows_broker_pipe::broker_pipe_present,
+};
+
+pub(super) struct Native;
+
+pub(super) struct NativeServer {
+    broker: BrokerServer,
+    // Drop after the Broker stops serving, before startup releases the Owner lease.
+    _journal: JournalDrain,
+}
+
+impl Startup for Native {
+    type Lease = OwnerLease;
+    type Ledger = LaunchLedger;
+    type Journal = SessionJournal;
+    type Server = NativeServer;
+
+    fn owner(&mut self) -> Result<OwnerEvidence, PipeError> {
+        local_owner_evidence()
+    }
+
+    fn is_console(&mut self, input: &Input) -> bool {
+        match input {
+            Input::Stdin(stdin) => {
+                let mut mode = 0;
+                // SAFETY: the borrowed standard handle and writable mode output are valid for the query.
+                unsafe { GetConsoleMode(stdin.as_raw_handle(), &mut mode) != 0 }
+            }
+            #[cfg(test)]
+            Input::Synthetic(_) => false,
+        }
+    }
+
+    fn acquire(&mut self, owner: &OwnerEvidence, _environment: &Environment) -> Result<OwnerLease, LeaseError> {
+        #[cfg(test)]
+        if let Some(name) = &_environment.synthetic_lease {
+            return OwnerLease::acquire_synthetic(name);
+        }
+        OwnerLease::acquire(owner)
+    }
+
+    fn pipe_running(&mut self, name: &str) -> io::Result<bool> {
+        broker_pipe_present(name)
+    }
+
+    fn language(&mut self, profile: &str) -> Result<WindowLanguage, &'static str> {
+        configured_language(Some(profile)).map(|(language, source)| WindowLanguage(language, source))
+    }
+
+    fn window_action_app(&mut self, profile: &str) -> Option<Vec<u8>> {
+        use crate::read_files::allowed_roots_config::{OwnerSetting,read_owner_setting};
+        read_owner_setting(profile,OwnerSetting::TunnelScreenApp).ok().flatten()
+    }
+
+    fn roots(&mut self, checkout: &str, profile: &str) -> Result<Roots, &'static str> {
+        let config = AllowedRootsConfig::read_startup(checkout, profile).map_err(|error| error.reason)?;
+        let distinct = |paths: &[String]| {
+            let mut seen = HashSet::new();
+            paths.iter().filter(|path| seen.insert(*path)).cloned().collect::<Vec<_>>()
+        };
+        let full = distinct(config.full());
+        let read_only = distinct(config.read_only());
+        Ok(Roots {
+            commands: CommandRoots::from_paths(&full, &read_only)?,
+            full: full.len(),
+            read_only: read_only.len(),
+        })
+    }
+
+    fn storage(&mut self, parent: &Path) -> Result<PathBuf, StorageError> {
+        ensure_owner_storage(parent)
+    }
+
+    fn ledger(&mut self, storage: &Path) -> Result<LaunchLedger, LedgerError> {
+        LaunchLedger::open(storage.join(LEDGER_NAME))
+    }
+
+    fn journal(&mut self, storage: &Path, archive: bool) -> Result<SessionJournal, JournalError> {
+        SessionJournal::open(storage, archive)
+    }
+
+    fn unknown_count(&mut self, ledger: &LaunchLedger) -> Result<usize, LedgerError> {
+        ledger.unresolved().map(|rows| rows.len())
+    }
+
+    fn console(
+        &mut self, mut ledger: LaunchLedger, resolve_id: Option<&str>, input: Input, out: &mut dyn Write,
+    ) -> Result<bool, ConsoleError> {
+        match resolve_id {
+            Some(id) => return resolve_unknown(&mut ledger, id, BufReader::new(input), out),
+            None => {
+                let count = list_unknown(&ledger, &mut *out)?;
+                writeln!(out, "[INFO] {count} launch(es) with an unknown outcome.")?;
+            }
+        }
+        Ok(true)
+    }
+
+    fn server(
+        &mut self, owner: OwnerEvidence, name: &str, language: Language, roots: Roots,
+        ledger: LaunchLedger, journal: SessionJournal, environment: &Environment,
+        interactive: Option<Arc<crate::broker_runner::InteractivePython>>, window_app: Option<String>,
+    ) -> Result<(NativeServer, bool), ServerError> {
+        let (jobs, drain) = JobManager::new(ledger).with_journal(journal)
+            .map_err(|_| ServerError::ServiceUnavailable)?;
+        let mut pilot_enabled = false;
+        let enabled = &mut pilot_enabled;
+        let window_owner=owner.clone();
+        let broker = BrokerServer::start_named(owner, name, move |watch| {
+            let pending = Arc::new(PendingReviews::default());
+            #[cfg(test)]
+            let review = if environment.fake_dialog {
+                Ok(OwnerReview::for_test(pending, jobs, watch, NoDialog))
+            } else {
+                OwnerReview::with_language(pending, jobs, watch, language)
+            };
+            #[cfg(not(test))]
+            let review = OwnerReview::with_language(pending, jobs, watch, language);
+            let review = review.map_err(|_| ServerError::ServiceUnavailable)?;
+            let mut service = BrokerService::new(BrokerPolicy::new(roots.commands), review);
+            if let Some(root) = environment.edit_pilot_executable.as_deref().and_then(edit_pilot_root) {
+                if let Some(root) = root.to_str() {
+                    *enabled = service.enable_text_pilot(root, environment.create_pilot);
+                }
+            }
+            if environment.source_review_pilot {
+                service.enable_source_review();
+            }
+            if let Some(app)=window_app { service.enable_window_action(app,window_owner); }
+            if let Some(python) = interactive {
+                service.enable_interactive(python);
+            }
+            Ok(service)
+        })?;
+        Ok((NativeServer { broker, _journal: drain }, pilot_enabled))
+    }
+
+    fn shutdown(&mut self, mut server: NativeServer) -> Result<(), ServerError> {
+        server.broker.shutdown()
+    }
+
+    fn release(&mut self, lease: OwnerLease) -> Result<(), LeaseError> {
+        lease.release()
+    }
+}
+
+#[cfg(test)]
+struct NoDialog;
+
+#[cfg(test)]
+impl crate::owner_review::OwnerDialog for NoDialog {
+    fn show(
+        &self, _: crate::owner_review::DialogInput<'_>, _: &mut (dyn FnMut() -> bool + Send),
+    ) -> Result<crate::owner_review::DialogDecision, crate::owner_review::DialogError> {
+        panic!("B7b status fixture unexpectedly reached the Owner dialog")
+    }
+}
+
+type StopSignal = mpsc::Sender<io::Result<()>>;
+type CloseCompletion = Arc<(Mutex<bool>, Condvar)>;
+
+pub(super) struct StopControl {
+    tx: StopSignal,
+    rx: mpsc::Receiver<io::Result<()>>,
+    _handler: Option<ControlHandler>,
+}
+
+impl StopControl {
+    pub(super) fn new(input: &Input) -> io::Result<Self> {
+        let (tx, rx) = mpsc::channel();
+        let handler = if matches!(input, Input::Stdin(_)) {
+            Some(ControlHandler::install(tx.clone())?)
+        } else {
+            None
+        };
+        Ok(Self { tx, rx, _handler: handler })
+    }
+
+    pub(super) fn start_reader(&self, mut input: Input) -> io::Result<()> {
+        let tx = self.tx.clone();
+        // Console control can stop the main thread while this read is blocked.
+        // The Broker executable exits immediately after the main thread's cleanup.
+        thread::Builder::new().name("sora-broker-stdin".into()).spawn(move || {
+            let mut buffer = [0; 4096];
+            let result = loop {
+                match input.read(&mut buffer) {
+                    Ok(0) => break Ok(()),
+                    Ok(_) => {}
+                    Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                    Err(error) => break Err(error),
+                }
+            };
+            let _ = tx.send(result);
+        })?;
+        Ok(())
+    }
+
+    pub(super) fn wait(&self) -> io::Result<()> {
+        self.rx.recv().map_err(|_| io::Error::other("Broker stop signal unavailable"))?
+    }
+}
+
+static REGISTRATION: Mutex<()> = Mutex::new(());
+static ACTIVE: Mutex<Option<(StopSignal, CloseCompletion)>> = Mutex::new(None);
+
+struct ControlHandler {
+    completion: CloseCompletion,
+    _registration: MutexGuard<'static, ()>,
+}
+
+impl ControlHandler {
+    fn install(tx: StopSignal) -> io::Result<Self> {
+        let registration = REGISTRATION.try_lock().map_err(|_| io::Error::other("Broker stop handler already in use"))?;
+        let completion = Arc::new((Mutex::new(false), Condvar::new()));
+        *ACTIVE.lock().unwrap_or_else(|error| error.into_inner()) = Some((tx, Arc::clone(&completion)));
+        // SAFETY: the callback has a static address and uses synchronized process-local state only.
+        if unsafe { SetConsoleCtrlHandler(Some(console_control), 1) } == 0 {
+            let error = io::Error::last_os_error();
+            *ACTIVE.lock().unwrap_or_else(|poison| poison.into_inner()) = None;
+            return Err(error);
+        }
+        Ok(Self { completion, _registration: registration })
+    }
+}
+
+impl Drop for ControlHandler {
+    fn drop(&mut self) {
+        let (finished, changed) = &*self.completion;
+        *finished.lock().unwrap_or_else(|error| error.into_inner()) = true;
+        changed.notify_all();
+        // SAFETY: the same static callback is being removed while its registration is held exclusively.
+        unsafe { SetConsoleCtrlHandler(Some(console_control), 0) };
+        *ACTIVE.lock().unwrap_or_else(|error| error.into_inner()) = None;
+    }
+}
+
+extern "system" fn console_control(event: u32) -> i32 {
+    if !matches!(event, CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT) {
+        return 0;
+    }
+    let signals = ACTIVE.lock().unwrap_or_else(|error| error.into_inner()).clone();
+    let Some((tx, completion)) = signals else { return 0 };
+    let _ = tx.send(Ok(()));
+    if event == CTRL_CLOSE_EVENT {
+        // Windows terminates the process when this handler returns or its
+        // deadline expires. Keep it alive through main-thread lease release.
+        let (finished, changed) = &*completion;
+        let finished = finished.lock().unwrap_or_else(|error| error.into_inner());
+        drop(changed.wait_while(finished, |finished| !*finished).unwrap_or_else(|error| error.into_inner()));
+    }
+    1
+}
