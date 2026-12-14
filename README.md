@@ -1,79 +1,106 @@
 # Sora Commander (Rust)
 
-**An open-source MCP server for Windows that lets ChatGPT read files you allow, and run commands or operate one app window only after you click Approve on your PC.** Source only, developer preview, not accepted for production use. The guide is in Japanese: [INSTALL.ja.md](INSTALL.ja.md).
+English | **[日本語の説明はこちら](README.ja.md)**
 
----
+**An open-source MCP server for Windows that lets ChatGPT work on your own PC: read the folders you allow, see one app window you choose, and click, scroll or type in that app, or run a command, only after you press Approve on your PC.**
 
-ChatGPT から自分の Windows PC を使うための MCP サーバーです。許可したフォルダを読み、コマンドの実行やアプリの操作は、PC の承認窓で**承認**を押したときだけ行います。[Python 版](https://github.com/kurojack-jp/SoraCommander)の後継で、Rust で書き直しました。
+You can use it from an ordinary ChatGPT chat, and from **dots**, ChatGPT's always-on agent, which uses the same apps. Ask "open the settings in that app and search for X", and ChatGPT takes a screenshot of the window, picks the spot, and asks to click. A review window appears on your PC; nothing is clicked until you press **Approve**.
 
-> **開発者向けのプレビューです。** 作者の PC と試験用の VM でしか確かめていません。AI に PC を操作させるソフトなので、承認窓の中身を読んで判断できる人だけが使ってください。
+It is the successor of the [Python edition](https://github.com/kurojack-jp/SoraCommander), rewritten in Rust.
 
-## できること
+> **Developer preview, source only.** It has been checked only on the author's PC and in a test VM. It lets an AI operate your PC, so use it only if you can read a review window and decide for yourself. `status` reports `remote_ready=false`: it has not been accepted for production use.
 
-| ChatGPT の依頼 | 動き |
+## What it does
+
+| ChatGPT asks to | What happens |
 | --- | --- |
-| 許可したフォルダのファイルを読む・探す | 承認窓なしで行う |
-| コマンドを実行する | 承認窓が出る。承認したときだけ1回実行する |
-| 選んだアプリ1つのスクリーンショットを撮る | トンネルが動いている間は、承認窓なしで撮る |
-| そのアプリで、押す・スクロール・文字を入れる | 1回ごとに承認窓が出る |
-| 許可していないフォルダや、保護された名前のファイルを読む | 断る |
+| Read or search files in a folder you allowed | Done without a review window |
+| Take a screenshot of the one app you chose | Done without a review window while the tunnel runs |
+| Click, scroll or enter text in that app | A review window appears each time; done once, only if you approve |
+| Run a command | A review window appears; run once, only if you approve |
+| Read a folder you did not allow, or a file with a protected name | Refused |
 
-- 承認は PC の前でしかできません。離れた場所から承認する方法はありません。
-- 結果が分からなくなった依頼は、自動でやり直しません。
-- 確認できないことがあれば、実行せずに止まります。
+- Approval happens only at the PC. There is no way to approve from somewhere else.
+- A request whose outcome is unknown is never retried automatically.
+- When something cannot be verified, it stops instead of acting.
+- An action stops with `TARGET_CHANGED` if the window under the point no longer looks like the screenshot that was approved.
 
-## 始め方
+## Operating an app on your screen
 
-[導入手順](INSTALL.ja.md)を見てください。ビルド、フォルダの許可、トンネル、ChatGPT への接続の順に進めます。
+Screen control is limited to one app you name by its package family name (`tunnel-rust-screen-app.txt`). Other windows and the rest of the desktop are not shown and cannot be touched.
 
-## 安全のために知っておくこと
+- Click, scroll and text entry use UI Automation on the element under the point, not simulated mouse or keyboard input. The app is brought to the front after you approve.
+- Password fields, disabled buttons and points hidden by another window are refused, even after approval.
+- The Approve button in the review window accepts only real mouse or keyboard input from you. Nothing in the program can press it for you.
 
-- **許可したフォルダの中身は ChatGPT に送られます。** パスワードやキーのあるフォルダは許可しないでください。保護は名前で判断するので、`config.yaml` などに書いた秘密は防げません。
-- **承認したコマンドは、あなたの Windows の権限で動きます。** ほかのフォルダにも届きます。出力は ChatGPT に送られます。
-- **スクリーンショットに写ったものは、すべて ChatGPT に送られます。** 秘密かどうかは見分けられません。
-- 同じ Windows アカウントで動くほかのプログラムからは守れません。トンネルのキーは平文で保存されます。
-- 覚えのない承認窓は、拒否してください。
+Verified on the author's PC (December 2026), from ChatGPT through the tunnel, with one app: opening its settings, scrolling, pressing a search button, entering text into a search box, and clicking the app while it was behind another window. Not yet verified: other apps, other monitors, 125% or 150% display scaling, and scrolling or text entry while the app is behind another window. Some apps save as soon as text is entered.
 
-## 含まれないもの・確かめていないこと
+From dots, on the same PC, searching in that app's settings worked (click and text entry). Talking through the app's chat box did not: the text shown in that box keeps changing, so the request stops. Boxes whose text changes on their own are not supported yet.
 
-- ビルド済みの EXE、インストーラー、署名、自動起動、自動更新
-- Muse との接続、VM の画面操作、Obsidian や Codex の補助機能
-- 画面操作は、作者の PC では1つのアプリでだけ確かめました。125%・150% の表示倍率や、自動保存する入力欄は未確認です。
-- `status` の `remote_ready=false` は、製品としての受け入れ確認をしていないという意味です。
+## Getting started
 
-## ローカルの MCP クライアントで使う
+The full setup guide is in Japanese: [INSTALL.ja.md](INSTALL.ja.md). In short:
 
-トンネルを使わず、標準入出力の MCP サーバーとして起動することもできます。クライアントに EXE の絶対パスと引数を設定します。
+1. **Requirements.** Windows 11 x64, a normal (non-administrator) PowerShell, stable Rust (MSVC), Visual Studio Build Tools with "Desktop development with C++", PowerShell 7, Git for Windows. Python 3.13 only for the tests. For ChatGPT you also need OpenAI's `tunnel-client` and a ChatGPT plan that can connect custom MCP servers.
+2. **Build** in a folder whose path has no spaces. The launchers use `target\debug`, so do not add `--release`.
+
+   ```powershell
+   git clone https://github.com/kurojack-jp/SoraCommander-Rust.git C:\Work\SoraCommander
+   cd C:\Work\SoraCommander
+   cargo build --locked
+   ```
+
+3. **Choose folders.** Settings live in `%USERPROFILE%\.config\sora-commander` as UTF-8 text. `allowed-roots.txt` lists up to 16 folders (`read: C:\Work\Notes` for read-only). Check them with `.\tools\start-owner-readonly.cmd --check`.
+4. **Prepare the tunnel.** Create a tunnel and its API key by OpenAI's [Secure MCP Tunnel guide](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels). Use [tunnel-client v0.0.22](https://github.com/openai/tunnel-client/releases/tag/v0.0.22) (`tunnel-client-runtime-v0.0.22-windows-amd64.zip`); its SHA-256 is pinned and other versions are refused. Put these files in the settings folder:
+
+   | File | Content |
+   | --- | --- |
+   | `tunnel-rust-client.txt` | `client: C:\Tools\tunnel-client\tunnel-client-runtime.exe` |
+   | `tunnel-rust-id.txt` | The tunnel ID (`tunnel_...`) |
+   | `tunnel-rust.key` | The API key only, one line (stored as plain text) |
+   | `tunnel-rust-roots.txt` | Folders ChatGPT may read, `read: C:\Work\ProjectOne`, 1 to 16 lines |
+   | `tunnel-rust-command-roots.txt` | Where commands run, `run: C:\Work\ProjectOne` (also allow it in `allowed-roots.txt`) |
+   | `tunnel-rust-screen-app.txt` | The app to show and operate, `app: <package family name>` (see `Get-AppxPackage`) |
+
+5. **Start everything with one launcher.** It checks the settings, starts its own Broker (the part that shows review windows), then opens the tunnel. Run the check first; it starts nothing.
+
+   ```powershell
+   .\tools\start-tunnel-unified.cmd --check
+   ```
+
+   ```powershell
+   .\tools\start-tunnel-unified.cmd
+   ```
+
+   Read what it shows and type `START UNIFIED`. Press Ctrl+C once in that window to stop both the Broker and the tunnel. Smaller launchers exist for read-only, commands only, screenshots only and screen actions only; see the guide.
+6. **Connect ChatGPT** in web ChatGPT (chatgpt.com), with the tunnel already running: Settings → Apps (or Connectors) → Create, connection type **Tunnel**, pick your tunnel ID. The desktop app's MCP tab cannot use a tunnel. In a new chat, select the app and ask for `ping` and `status`; both should return `"status": "OK"`. Once the app exists in ChatGPT, dots can use it too (see the dots note under "Operating an app on your screen").
+
+If a review window appears that you did not ask for, press **Reject**.
+
+## Know before you use it
+
+- **Files in the folders you allow are sent to ChatGPT.** Do not allow folders that hold passwords or keys. Protection works by file name, so a secret written inside `config.yaml` is not caught.
+- **Approved commands run with your Windows account.** They can reach other folders, and their output is sent to ChatGPT.
+- **Everything in a screenshot is sent to ChatGPT.** It cannot tell what is secret. Hide secrets in the window first.
+- It cannot protect you from other programs running under the same Windows account. The tunnel key is stored as plain text.
+
+## Not included, not verified
+
+- Prebuilt EXE, installer, code signing, auto-start, auto-update
+- Muse connection, VM screen control, Obsidian and Codex helpers
+- The limits listed under "Operating an app on your screen"
+
+## With a local MCP client
+
+Without a tunnel, run it as a stdio MCP server. Give your client the absolute path of the EXE and the arguments.
 
 ```powershell
 .\target\debug\sora-commander-rust.exe --read-root 'C:\Work\ProjectOne'
 ```
 
-`--read-root` は16件まで指定できます。大文字と小文字まで、実際の名前に合わせてください。指定しないと、ファイルを読むツールは出ません。使えるツールの一覧は `tool_catalog` で見られます。
+`--read-root` can be given up to 16 times; match the real names, including case. Without it, the file-reading tools are not offered. `tool_catalog` lists the tools. Every other flag is off by default, and a repeated flag or a missing prerequisite stops the start. The flag table is in [README.ja.md](README.ja.md#ローカルの-mcp-クライアントで使う).
 
-ほかのフラグは、どれも最初はオフです。フラグの重複や、前提の不足があると起動しません。
-
-| フラグ | 追加されるもの | 前提 |
-| --- | --- | --- |
-| `--owner-settings <フォルダ>` | `allowed-roots.txt` と `tasks.json` から、フォルダとタスクを読む | `--read-root`・`--preview-root`・`--command-check-root` とは一緒に使えない |
-| `--task-presets <ファイル>` | `list_tasks` のタスク定義。パスと引数はクライアントに見える | ファイルが `--read-root` の中にある |
-| `--preview-root <フォルダ>` | 編集と新規作成のプレビュー（書き込まない） | — |
-| `--process-list` | 実行中のプロセスの PID と EXE 名 | — |
-| `--git-local-read` | インストール済みの Git で `git_log`・`git_show`・`git_snapshot`・`git_diff` を広げる | `--read-root` |
-| `--git-remote-read` | 認証なしの HTTPS で `git_remote_check` | `--read-root` |
-| `--dev-broker-read` | `request_status`、`review_status` | Broker |
-| `--dev-broker-effects` | `run_command` | `--dev-broker-read`、`--command-check-root <フォルダ>` |
-| `--dev-broker-wait-task` | `run_command_wait`、`run_task` | `--dev-broker-effects` |
-| `--dev-broker-stop` | `stop_process`、`stop_process_wait` | `--dev-broker-effects` |
-| `--dev-broker-files` | `create_directory`、`create_file`、`move_file`、`request_source_patch_dev` | `--dev-broker-effects` |
-| `--dev-broker-source-review` | `request_source_create`、`request_source_patch` と、その状態確認・取り消し | `--dev-broker-effects`、Broker 側で `SORA_NEXT_SOURCE_REVIEW_PILOT=1` |
-| `--dev-broker-interactive` | 数式専用の Python REPL と `send_input` | `--dev-broker-effects`、Broker 側で `SORA_NEXT_INTERACTIVE_PILOT=1` と `SORA_NEXT_INTERACTIVE_PYTHON` |
-| `--dev-broker-edit-observe` | `edit_review_status`、`await_edit_result` | `--dev-broker-read` |
-| `--dev-broker-disposable-review` | 使い捨てフォルダでのテキスト編集・作成 | `--dev-broker-effects`、`--dev-broker-edit-observe` |
-| `--dev-broker-ogf` | `ogf_cue`（作者の別プロジェクト OGF への合図。一般には使わない） | `--dev-broker-effects`、`--dev-broker-wait-task` と専用の設定 |
-| `--dev-effect-preflight` | 実行はせず、事前確認だけを返す | 上の実行用・Git 用のフラグとは一緒に使えない |
-
-## テスト
+## Tests
 
 ```powershell
 cargo test --locked
@@ -83,6 +110,6 @@ cargo test --locked
 py -3.13 -B tests/stdio_smoke.py target/debug/sora-commander-rust.exe
 ```
 
-## ライセンス
+## License
 
-コードは [AGPL-3.0](LICENSE) です。**Sora Commander** の名前とキャラクターの絵は対象外です。[NOTICE.md](NOTICE.md) を見てください。
+The code is under [AGPL-3.0](LICENSE). The **Sora Commander** name and the character art are not covered; see [NOTICE.md](NOTICE.md).
