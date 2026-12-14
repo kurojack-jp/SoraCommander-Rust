@@ -39,7 +39,7 @@ ChatGPT から自分の Windows PC を使うための MCP サーバーです。�
 - ビルド済みの EXE、インストーラー、署名、自動起動、自動更新
 - Muse との接続、VM の画面操作、Obsidian や Codex の補助機能
 - 画面操作は、作者の PC では1つのアプリでだけ確かめました。125%・150% の表示倍率や、自動保存する入力欄は未確認です。
-- `status` の `remote_ready=false` と `rust_gates=NOT_ACCEPTED` は、製品としての受け入れ確認をしていないという意味です。
+- `status` の `remote_ready=false` は、製品としての受け入れ確認をしていないという意味です。
 
 ## ローカルの MCP クライアントで使う
 
