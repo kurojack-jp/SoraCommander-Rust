@@ -1,6 +1,6 @@
 # 導入手順
 
-[README に戻る](README.ja.md)
+[README に戻る](README.ja.md) · [English](INSTALL.md)
 
 Sora Commander は、ソースから自分でビルドして使います。ビルド済みの EXE やインストーラーは配布していません。
 

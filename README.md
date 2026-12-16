@@ -39,7 +39,7 @@ From dots, on the same PC, searching in that app's settings worked (click and te
 
 ## Getting started
 
-The full setup guide is in Japanese: [INSTALL.ja.md](INSTALL.ja.md). In short:
+The full setup guide is [INSTALL.md](INSTALL.md) ([日本語](INSTALL.ja.md)). In short:
 
 1. **Requirements.** Windows 11 x64, a normal (non-administrator) PowerShell, stable Rust (MSVC), Visual Studio Build Tools with "Desktop development with C++", PowerShell 7, Git for Windows. Python 3.13 only for the tests. For ChatGPT you also need OpenAI's `tunnel-client` and a ChatGPT plan that can connect custom MCP servers.
 2. **Build** in a folder whose path has no spaces. The launchers use `target\debug`, so do not add `--release`.
