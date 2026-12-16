@@ -15,6 +15,26 @@ Sora Commander は、ソースから自分でビルドして使います。ビ�
 
 ChatGPT から使う場合は、さらに OpenAI の `tunnel-client` と、カスタム MCP サーバーをつなげられる ChatGPT のプランが要ります。
 
+## AI に導入を任せる（任意）
+
+次の文を、Windows PC でコマンドを実行できる AI のコーディングアシスタントに貼ってください。自分でやるべき操作の手前で止まります。
+
+```text
+次の手順に従って、この Windows 11 の PC に Sora Commander (Rust) を導入してください。
+https://github.com/kurojack-jp/SoraCommander-Rust/blob/main/INSTALL.ja.md
+
+- 管理者ではない PowerShell を使う。空白を含まないフォルダ（例: C:\Work\SoraCommander）に clone する。
+- Rust（MSVC 版）、Visual Studio Build Tools の「C++ によるデスクトップ開発」、PowerShell 7、Git が
+  あるか確かめ、なければ入れ方を私に伝える。何かをインストールする前に必ず私に聞く。
+- `cargo build --locked` を実行する。--release は付けない。
+- 許可するフォルダと見せるアプリを私に聞いてから、%USERPROFILE%\.config\sora-commander に
+  設定ファイルを書く。API キーをチャットに貼るよう求めない。INSTALL.ja.md にある、入力を隠す
+  Read-Host のコマンドを私が自分で実行するように伝える。
+- `.\tools\start-tunnel-unified.cmd --check` を実行し、結果を私に見せる。
+- そこで止まる。起動、START UNIFIED の入力、ChatGPT への接続、承認窓への回答はすべて私が行う。
+  「承認」を押したり、承認窓に答えたりしない。
+```
+
 ## 1. ビルドする
 
 **空白を含まないフォルダ**に置いてください。起動用のファイルは、空白のあるパスを断ります。AppData や Program Files の中も使えません。
