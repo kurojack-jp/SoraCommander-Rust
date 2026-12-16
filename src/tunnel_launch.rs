@@ -1,4 +1,5 @@
 //! Local, fail-closed admission and launch of the fixed tunnel profiles.
+mod startup_log;
 mod unified;
 use crate::{
     launch_checks::{LaunchCheck, Probe, ProbeError},
@@ -208,6 +209,7 @@ const ROOTS_COUNT: Hold = Hold(17, "[HOLD] The tunnel folder list must name 1 to
 const ROOTS_PATH: Hold = Hold(17, "[HOLD] A folder path in the tunnel folder list is not supported.");
 const SCREEN_SETTING_UNAVAILABLE: Hold = Hold(17, "[HOLD] The screen application setting is missing or unreadable.");
 const SCREEN_SETTING_FORMAT: Hold = Hold(17, r#"[HOLD] The screen application setting must contain exactly one "app: <package family name>" line."#);
+const SCREEN_APPS_FORMAT: Hold = Hold(17, r#"[HOLD] The screen application list must contain 1 to 4 different "app: <package family name>" lines."#);
 const ROOTS_LENGTH: Hold = Hold(17, "[HOLD] The tunnel folder list is too long to start.");
 const NOT_CONFIRMED: Hold = Hold(18, "[HOLD] The start was not confirmed on the local console.");
 const ID_REFUSED: Hold = Hold(11, "[HOLD] The tunnel ID setting is missing, unreadable, or invalid.");
@@ -337,6 +339,47 @@ pub(crate) fn parse_screen_app(bytes: &[u8]) -> Result<String, Hold> {
         .map(str::to_owned).ok_or(SCREEN_SETTING_FORMAT)
 }
 
+/// The unified command line has one value containing up to four verified PFNs.
+/// '+' is not a legal PFN character. Never put spaces or shell syntax in this field.
+pub fn unified_screen_apps(value: &str) -> Option<Vec<&str>> {
+    let mut apps=Vec::new();
+    for app in value.split('+') {
+        if apps.len()==4 || !valid_package_family(app)
+            || apps.iter().any(|previous:&&str| previous.eq_ignore_ascii_case(app))
+        { return None; }
+        apps.push(app);
+    }
+    Some(apps)
+}
+
+fn parse_screen_apps(bytes:&[u8]) -> Result<String,Hold> {
+    if bytes.len()>OwnerSetting::TunnelScreenApps.spec().1 { return Err(SCREEN_APPS_FORMAT); }
+    let text=std::str::from_utf8(bytes).map_err(|_|SCREEN_APPS_FORMAT)?;
+    let mut apps=Vec::new();
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let visible=line.trim_start_matches([' ','\t']);
+        if visible.is_empty() || visible.starts_with('#') {continue;}
+        let app=line.strip_prefix("app:")
+            .filter(|tail| tail.starts_with([' ','\t']))
+            .map(|tail|tail.trim_start_matches([' ','\t']))
+            .filter(|app| valid_package_family(app)).ok_or(SCREEN_APPS_FORMAT)?;
+        if apps.len()==4 {return Err(SCREEN_APPS_FORMAT);}
+        apps.push(app);
+    }
+    let packed=apps.join("+");
+    unified_screen_apps(&packed).ok_or(SCREEN_APPS_FORMAT)?;
+    Ok(packed)
+}
+
+pub(crate) fn read_unified_screen_apps(profile:&str) -> Result<String,Hold> {
+    if let Some(raw)=read_owner_setting(profile,OwnerSetting::TunnelScreenApps)
+        .map_err(|_|SCREEN_SETTING_UNAVAILABLE)?
+    { return parse_screen_apps(&raw); }
+    let raw=read_owner_setting(profile,OwnerSetting::TunnelScreenApp)
+        .map_err(|_|SCREEN_SETTING_UNAVAILABLE)?.ok_or(SCREEN_SETTING_UNAVAILABLE)?;
+    parse_screen_app(&raw)
+}
+
 /// The value of the only line that is not blank or a comment.
 fn single_value<'a>(bytes: &'a [u8], prefix: &str) -> Option<&'a str> {
     let text = std::str::from_utf8(bytes).ok()?;
@@ -364,7 +407,11 @@ fn mcp_command(checkout: &str, folders: &[String], command_folders: &[String],
     if let Some(spec) = &mode.command { command.push_str(spec.mcp_flags); }
     if let Some(spec) = &mode.screen {
         command.push_str(spec.args_prefix);
-        command.push_str(screen_app.filter(|name| valid_package_family(name)).ok_or(SCREEN_SETTING_FORMAT)?);
+        let app=screen_app.ok_or(SCREEN_SETTING_FORMAT)?;
+        if mode.broker==BrokerPolicy::Own {
+            unified_screen_apps(app).ok_or(SCREEN_APPS_FORMAT)?;
+        } else if !valid_package_family(app) { return Err(SCREEN_SETTING_FORMAT); }
+        command.push_str(app);
     }
     for folder in folders { command.push_str(&MCP_COMMAND_ROOT.replace("{root}", folder)); }
     if let Some(spec) = &mode.command {
@@ -428,6 +475,7 @@ fn checked<'a>(
         None => Vec::new(),
     };
     let screen_app = match &mode.screen {
+        Some(_) if mode.broker==BrokerPolicy::Own => Some(read_unified_screen_apps(profile)?),
         Some(spec) => {
             let raw = read_owner_setting(profile, spec.setting).ok().flatten().ok_or(SCREEN_SETTING_UNAVAILABLE)?;
             Some(parse_screen_app(&raw)?)
@@ -526,11 +574,20 @@ fn launch(
     Ok(if status.success() { 0 } else { 15 })
 }
 
+#[cfg(test)]
 fn execute(
+    start: bool, input: &Input<'_>, probe: impl FnMut(Probe) -> Result<bool, ProbeError>,
+    environment: impl Fn(&str) -> Option<OsString>, interactive: bool,
+    confirm: impl FnOnce() -> Option<Vec<u8>>, emit: impl FnMut(&str),
+) -> u8 {
+    execute_observed(start,input,probe,environment,interactive,confirm,emit).0
+}
+
+fn execute_observed(
     start: bool, input: &Input<'_>, mut probe: impl FnMut(Probe) -> Result<bool, ProbeError>,
     environment: impl Fn(&str) -> Option<OsString>, interactive: bool,
     confirm: impl FnOnce() -> Option<Vec<u8>>, mut emit: impl FnMut(&str),
-) -> u8 {
+) -> (u8,Option<Hold>) {
     let mode = input.mode.spec();
     let result = checked(input, &mode, &mut probe).and_then(|ready| {
         if start && !interactive && mode.broker == BrokerPolicy::None { return Err(NOT_CONFIRMED); }
@@ -547,7 +604,12 @@ fn execute(
         }
         if let Some(spec) = &mode.screen {
             let app = ready.screen_app.as_deref().ok_or(SCREEN_SETTING_FORMAT)?;
-            emit(&format!("{} {app}", spec.heading));
+            if mode.broker==BrokerPolicy::Own && app.contains('+') {
+                emit("[INFO] Shared applications; each capture or action targets only one window:");
+                for member in unified_screen_apps(app).ok_or(SCREEN_APPS_FORMAT)? {
+                    emit(&format!("[APP] {member}"));
+                }
+            } else { emit(&format!("{} {app}", spec.heading)); }
             for &line in spec.notices { emit(line); }
         }
         if !start { emit(CHECK_OK); return Ok(0); }
@@ -560,11 +622,27 @@ fn execute(
         // The checks before the prompt may be several minutes old.
         readiness(input, &mut probe)?;
         check_broker(&mode, &mut probe)?;
+        if mode.broker==BrokerPolicy::Own
+            && ready.screen_app.as_deref()!=Some(read_unified_screen_apps(ready.profile)?.as_str())
+        { return Err(SCREEN_SETTING_UNAVAILABLE); }
         launch(ready, environment, &mut emit)
     });
     match result {
-        Ok(code) => code,
-        Err(Hold(code, line)) => { emit(line); code }
+        Ok(code) => (code,None),
+        Err(hold @ Hold(code, line)) => { emit(line); (code,Some(hold)) }
+    }
+}
+
+fn startup_hold_reason(hold: Hold) -> startup_log::Reason {
+    use startup_log::Reason::*;
+    if hold.1 == SCREEN_SETTING_UNAVAILABLE.1 || hold.1 == SCREEN_SETTING_FORMAT.1 || hold.1 == SCREEN_APPS_FORMAT.1 { return ScreenSetting; }
+    if hold.1 == HOST_REFUSED.1 { return HostIdentity; }
+    if hold.1 == BROKER_UNKNOWN.1 || hold.1 == BROKER_REFUSED.1 { return BrokerIdentity; }
+    match hold.0 {
+        19 => AdminOrIdentity, 6 => Checkout, 3 => Busy, 7 => Probe,
+        16 => BrokerIdentity, 10 => ClientPinOrSetting, 13 | 17 => Roots,
+        18 => Confirmation, 11 => TunnelId, 12 => TunnelKey, 14 => ClientStart, 15 => ClientWait,
+        20 => BrokerReady, 21 => BrokerExited, 22 => Cleanup, _ => Other,
     }
 }
 
@@ -573,7 +651,7 @@ fn execute(
 /// The CLI never overrides admission or console confirmation with flags.
 pub fn run(
     mode: Mode, start: bool, checkout: &str, profile: Option<&str>, interactive: bool,
-    confirm: impl FnOnce() -> Option<Vec<u8>>, emit: impl FnMut(&str),
+    confirm: impl FnOnce() -> Option<Vec<u8>>, mut emit: impl FnMut(&str),
 ) -> u8 {
     let image = std::env::current_exe().ok();
     let input = Input { mode, elevated: process_elevated().ok(), checkout, profile,
@@ -583,7 +661,26 @@ pub fn run(
         BrokerPolicy::Existing => command_probe,
         BrokerPolicy::Own => unified_probe,
     };
-    execute(start, &input, probe, |name| std::env::var_os(name), interactive, confirm, emit)
+    use startup_log::{Event,LaunchLog};
+    let mut log = if start && interactive && matches!(mode,Mode::Unified) && input.elevated==Some(false) {
+        LaunchLog::start(crate::commander_log_level::Level::parse(
+            std::env::var_os(crate::commander_log_level::ENV).as_deref()))
+    } else { None };
+    if let Some(log) = &mut log { log.event(Event::Preflight,None,None); }
+    let (code,hold) = execute_observed(start, &input, probe, |name| std::env::var_os(name),
+        interactive, confirm, |line| {
+        if line == unified::CONNECTED_MSG {
+            if let Some(log) = &mut log { log.event(Event::Connected,None,None); }
+        }
+        emit(line);
+    });
+    if let Some(log) = &mut log {
+        match hold {
+            Some(hold)=>log.event(Event::Hold,Some(code),Some(startup_hold_reason(hold))),
+            None=>log.event(Event::Exited,Some(code),None),
+        }
+    }
+    code
 }
 
 #[cfg(test)]
@@ -714,6 +811,26 @@ fn main() {
     }
 
     #[test]
+    fn unified_shared_app_list_is_bounded_exact_and_unique() {
+        let a="NousResearchInc.HermesAgent_sznbd6dv1j3v4";
+        let b="Microsoft.WindowsNotepad_8wekyb3d8bbwe";
+        let pair=format!("app: {a}\r\napp: {b}\r\n");
+        let packed=parse_screen_apps(pair.as_bytes()).unwrap_or_else(|_|panic!("valid shared list"));
+        assert_eq!(unified_screen_apps(&packed),Some(vec![a,b]));
+        for bad in [
+            format!("app: {a}\napp: {}\n",a.to_ascii_lowercase()),
+            format!("app: {a}+{b}\n"),
+            format!("app: {a}\napp: {b} \n"),
+            (0..5).map(|i|format!("app: Test.App{i}_0123456789abc\n")).collect(),
+            "# no apps".into(),
+        ] {
+            assert!(parse_screen_apps(bad.as_bytes()).is_err(),"{bad}");
+        }
+        assert!(parse_screen_app(pair.as_bytes()).is_err());
+        assert!(unified_screen_apps(&format!("{a}+")).is_none());
+    }
+
+    #[test]
     fn unified_admission_conflicts_check_and_denial_never_spawn() {
         let Some(base) = child_fixture("tunnel_launch::tests::unified_admission_conflicts_check_and_denial_never_spawn") else { return };
         let fixture = Fixture::new(base);
@@ -752,6 +869,20 @@ fn main() {
         assert!(lines.iter().any(|s| s.contains("COMMAND FOLDER")));
         assert!(lines.iter().any(|s| s.contains("Synthetic.App_0123456789abc")));
         assert_eq!(lines.last().unwrap(), CHECK_OK);
+        let multi=fixture.base.join(OWNER).join("tunnel-rust-screen-apps.txt");
+        let first="Synthetic.App_0123456789abc";
+        let second="Synthetic.Editor_0123456789abc";
+        fs::write(&multi,format!("app: {first}\napp: {second}\n")).unwrap();
+        let (code,lines)=attempt(false,false,Some(false),"",0);
+        assert_eq!(code,0);
+        assert!(lines.contains(&format!("[APP] {first}")) && lines.contains(&format!("[APP] {second}")));
+        let ready=checked(&input,&Mode::Unified.spec(),&mut free).unwrap_or_else(|_|panic!("synthetic multi check"));
+        assert_eq!(ready.screen_app.as_deref(),Some(format!("{first}+{second}").as_str()));
+        assert!(ready.command.contains(&format!("--screen-app {first}+{second} ")));
+        drop(ready);
+        fs::write(&multi,format!("app: {first}\napp: {first}\n")).unwrap();
+        assert_eq!(attempt(false,false,Some(false),"",0).0,SCREEN_APPS_FORMAT.0);
+        remove_fixture_file(&multi);
         assert_eq!(attempt(true, true, None, word, 0).0, ELEVATION_UNKNOWN.0);
         assert_eq!(attempt(true, true, Some(true), word, 0).0, ELEVATED.0);
         assert_eq!(attempt(true, false, Some(false), word, 0).0, NOT_CONFIRMED.0);

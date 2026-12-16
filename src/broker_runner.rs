@@ -352,6 +352,9 @@ pub struct JobManager {
     uncertain: HashMap<String, LaunchPhase>,
     closed: bool,
     startup_cleanup_error: Option<OperationError>,
+    command_receipts: Option<crate::command_receipts::live::Ingress>,
+    #[cfg(test)]
+    receipt_fixture: Option<crate::command_receipts::synthetic::Capture>,
 }
 
 impl JobManager {
@@ -390,10 +393,35 @@ impl JobManager {
             uncertain: HashMap::new(),
             closed: false,
             startup_cleanup_error: None,
+            command_receipts: None,
+            #[cfg(test)]
+            receipt_fixture: None,
         }
     }
 
+    pub(crate) fn set_command_receipts(&mut self, ingress: crate::command_receipts::live::Ingress) {
+        self.command_receipts = Some(ingress);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attach_receipt_fixture(&mut self, capture:crate::command_receipts::synthetic::Capture) {
+        self.receipt_fixture=Some(capture);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_synthetic(&mut self,approved:ApprovedLaunch,origin:crate::command_receipts::synthetic::Origin) -> StartOutcome {
+        if matches!(origin, crate::command_receipts::synthetic::Origin::Unverified) {
+            self.start(approved)
+        } else { self.start_inner(approved,origin) }
+    }
+
     pub fn start(&mut self, approved: ApprovedLaunch) -> StartOutcome {
+        self.start_inner(approved, #[cfg(test)] crate::command_receipts::synthetic::Origin::Unverified)
+    }
+
+    fn start_inner(&mut self,approved:ApprovedLaunch,
+        #[cfg(test)] origin:crate::command_receipts::synthetic::Origin,
+    ) -> StartOutcome {
         use LaunchPhase::*;
         let ApprovedLaunch { command, review, interactive } = approved;
         let review_current = || review.still_valid() && interactive.as_ref().is_none_or(|(launch, owner)| {
@@ -537,14 +565,34 @@ impl JobManager {
         // The activity store never acquires a manager, job, or journal lock.
         self.activity.publish(Record::job(id, session.wire(), "RUNNING"));
         let (send, receive) = mpsc::channel();
+        let command_receipts = self.command_receipts.as_ref().filter(|_| !command.interactive()).cloned();
+        #[cfg(test)]
+        let capture = self.receipt_fixture.as_ref().filter(|_| !command.interactive());
         let run = {
             let (job, durable) = (Arc::clone(&job), Arc::clone(&self.durability));
             let journal = self.journal.clone();
             let activity = self.activity();
             let request_id = id.clone();
             Box::new(move || {
-                if let Ok(child) = receive.recv() {
+                #[cfg(test)]
+                let Ok((child, receipt_fixture)): Result<(_, Option<crate::command_receipts::synthetic::Capture>), _> = receive.recv() else { return; };
+                #[cfg(not(test))]
+                let Ok(child) = receive.recv() else { return; };
+                {
                     supervise(child, &job, &durable, deadline, digest);
+                    if let Some(ingress) = command_receipts {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            if let Some(outcome) = job.receipt_outcome() {
+                                ingress.submit(&request_id, outcome);
+                            }
+                        }));
+                    }
+                    #[cfg(test)]
+                    if let (Some(capture),Some(outcome))=(receipt_fixture,job.receipt_outcome()) {
+                        // The synthetic observer cannot derail the original result.
+                        let _=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
+                            capture.terminal(&request_id,outcome)));
+                    }
                     match job.activity_status() {
                         Ok(status) => activity.publish(Record::job(&request_id, session.wire(), status.as_str())),
                         Err(_) => activity.invalidate(),
@@ -566,7 +614,13 @@ impl JobManager {
             let _ = worker.join();
             return self.failed_start(id, digest, Supervised, error, child.discard());
         }
-        if let Err(mpsc::SendError(mut child)) = send.send(child) {
+        #[cfg(test)]
+        let sent = (if let Some(capture) = capture {
+            capture.handoff(origin, |receipt| send.send((child, receipt)))
+        } else { send.send((child, None)) }).map_err(|mpsc::SendError((child, _))| child);
+        #[cfg(not(test))]
+        let sent = send.send(child).map_err(|error| error.0);
+        if let Err(mut child) = sent {
             let _ = worker.join();
             let error = OperationError::new("SupervisorHandoff");
             return self.failed_start(id, digest, Supervised, error, child.discard());

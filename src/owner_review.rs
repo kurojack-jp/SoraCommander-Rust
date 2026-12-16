@@ -224,10 +224,11 @@ pub struct WindowActionProposal {
     kind: WindowActionKind,
     text: Option<String>,
     picture: Arc<WindowPicture>,
+    comparison: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum WindowActionKind { Click, Up, Down, Text }
+enum WindowActionKind { Click, Up, Down, Text, Focus }
 
 #[derive(PartialEq, Eq)]
 struct WindowPicture { pixels: Vec<u8>, width: i32, height: i32, point: [i32; 2] }
@@ -245,6 +246,7 @@ impl WindowActionProposal {
         { return None; }
         let (kind,text) = match op {
             Operation::Click => (WindowActionKind::Click,None),
+            Operation::FocusOnly => (WindowActionKind::Focus,None),
             Operation::Scroll(Direction::Up) => (WindowActionKind::Up,None),
             Operation::Scroll(Direction::Down) => (WindowActionKind::Down,None),
             Operation::SetText(s) if crate::window_action::valid_text(s) => (WindowActionKind::Text,Some(s.clone())),
@@ -252,9 +254,19 @@ impl WindowActionProposal {
         };
         let mut pixels=Vec::with_capacity(p.width*p.height*4);
         for c in p.rgb.chunks_exact(3) { pixels.extend_from_slice(&[c[2],c[1],c[0],0]); }
-        Some(Self {app:app.to_owned(),kind,text,picture:Arc::new(WindowPicture {
+        Some(Self {app:app.to_owned(),kind,text,comparison:false,picture:Arc::new(WindowPicture {
             pixels,width:p.width as i32,height:p.height as i32,point:p.point.map(|x|x as i32),
         })})
+    }
+
+    pub(crate) fn comparison(app:&str, op:&crate::window_action::Operation,
+        before:&crate::window_action::Preview, after:&crate::window_action::Preview,
+    ) -> Option<Self> {
+        if !matches!(op,crate::window_action::Operation::SetText(_)) {return None;}
+        let pair=crate::window_action::Preview::pair(before,after)?;
+        let mut proposal=Self::new(app,op,&pair)?;
+        proposal.comparison=true;
+        Some(proposal)
     }
 }
 
@@ -319,6 +331,7 @@ impl ReviewShutdown {
 pub struct OwnerReview {
     pending: Arc<PendingReviews>,
     jobs: Mutex<JobManager>,
+    command_receipts: Option<crate::command_receipts::live::Ingress>,
     watch: SessionWatch,
     language: Language,
     dialog: Arc<dyn OwnerDialog>,
@@ -362,7 +375,7 @@ impl OwnerReview {
         pending: Arc<PendingReviews>, jobs: JobManager, watch: SessionWatch, language: Language, session: u32,
     ) -> Self {
         Self {
-            pending, jobs: Mutex::new(jobs), watch, language,
+            pending, jobs: Mutex::new(jobs), command_receipts: None, watch, language,
             dialog: Arc::new(NativeOwnerDialog),
             owner_present: Arc::new(move || matches!(query_session(session), Ok((true, true)))),
             clock: Arc::new(Instant::now),
@@ -376,7 +389,7 @@ impl OwnerReview {
     #[cfg(test)]
     pub(crate) fn for_test(pending: Arc<PendingReviews>, jobs: JobManager, watch: SessionWatch, dialog: impl OwnerDialog + 'static) -> Self {
         Self {
-            pending, jobs: Mutex::new(jobs), watch, language: Language::En,
+            pending, jobs: Mutex::new(jobs), command_receipts: None, watch, language: Language::En,
             dialog: Arc::new(dialog), owner_present: Arc::new(|| true), clock: Arc::new(Instant::now),
             shutdown: ReviewShutdown::default(), dialog_open: Arc::default(), child_grace: CHILD_GRACE,
         }
@@ -407,21 +420,25 @@ impl OwnerReview {
     }
 
     pub fn review_once(&self, pending_id: &str) -> ReviewOutcome {
-        self.review_with_binding(pending_id, || self.watch.snapshot().and_then(ReviewBinding::new), None)
+        self.review_with_binding(pending_id, || self.watch.snapshot().and_then(ReviewBinding::new), None,
+            #[cfg(test)] Default::default())
     }
 
-    pub(crate) fn review_bound(&self, pending_id: &str, binding: ReviewBinding) -> ReviewOutcome {
-        self.review_with_binding(pending_id, || Some(binding), None)
+    pub(crate) fn review_bound(&self,pending_id:&str,binding:ReviewBinding,
+        #[cfg(test)] receipt_origin:crate::command_receipts::synthetic::Origin,
+    ) -> ReviewOutcome {
+        self.review_with_binding(pending_id,|| Some(binding),None,#[cfg(test)] receipt_origin)
     }
 
     pub(crate) fn review_bound_interactive(
         &self, pending_id: &str, binding: ReviewBinding, launch: InteractiveLaunch,
     ) -> ReviewOutcome {
-        self.review_with_binding(pending_id, || Some(binding), Some(launch))
+        self.review_with_binding(pending_id, || Some(binding), Some(launch), #[cfg(test)] Default::default())
     }
 
     fn review_with_binding(
         &self, pending_id: &str, binding: impl FnOnce() -> Option<ReviewBinding>, interactive: Option<InteractiveLaunch>,
+        #[cfg(test)] receipt_origin:crate::command_receipts::synthetic::Origin,
     ) -> ReviewOutcome {
         let now = (self.clock)();
         let pending = match self.pending.claim(pending_id, now) {
@@ -449,12 +466,15 @@ impl OwnerReview {
         }
         match answer {
             Ok(DialogDecision::Expired) if review_clock.lock().is_ok_and(|timer| timer.expired((self.clock)())) => {
-                return self.retire(&pending, ReviewOutcome::timed_out(ReviewReason::Expired));
+                return self.retire_with_receipt(&pending, ReviewOutcome::timed_out(ReviewReason::Expired),
+                    crate::command_receipts::Outcome::ReviewExpired);
             }
             Ok(DialogDecision::Closed) => {
-                return self.retire(&pending, ReviewOutcome::timed_out(ReviewReason::Closed));
+                return self.retire_with_receipt(&pending, ReviewOutcome::timed_out(ReviewReason::Closed),
+                    crate::command_receipts::Outcome::ReviewClosed);
             }
-            Ok(DialogDecision::Deny) => return self.retire(&pending, ReviewOutcome::denied()),
+            Ok(DialogDecision::Deny) => return self.retire_with_receipt(&pending, ReviewOutcome::denied(),
+                crate::command_receipts::Outcome::Denied),
             Ok(DialogDecision::Approve) if self.review_current(&review_clock) => {}
             _ => return self.retire(&pending, ReviewOutcome::unavailable()),
         }
@@ -487,7 +507,12 @@ impl OwnerReview {
         if !self.guard(&binding) || (!consumed.command().interactive() && !self.review_current(&review_clock)) {
             return ReviewOutcome::authorization_failed();
         }
-        ReviewOutcome::start(request_id, || jobs.start(approved))
+        ReviewOutcome::start(request_id, || {
+            #[cfg(test)]
+            { jobs.start_synthetic(approved,receipt_origin) }
+            #[cfg(not(test))]
+            { jobs.start(approved) }
+        })
     }
 
     fn review_interactive_launch(
@@ -716,6 +741,22 @@ impl OwnerReview {
             Err(mpsc::RecvTimeoutError::Timeout) => Err(unavailable("dialog_thread_timeout", 0)),
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(unavailable("dialog_thread_disconnected", 0)),
         }
+    }
+
+    pub(crate) fn set_command_receipts(&mut self, ingress: crate::command_receipts::live::Ingress) {
+        self.command_receipts = Some(ingress);
+    }
+
+    fn retire_with_receipt(
+        &self, pending: &PendingReview, outcome: ReviewOutcome, receipt: crate::command_receipts::Outcome,
+    ) -> ReviewOutcome {
+        if self.pending.reject_claim(pending).is_err() { return ReviewOutcome::unconfirmed(); }
+        if let Some(ingress) = &self.command_receipts {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                ingress.submit(pending.command().request_id(), receipt)
+            }));
+        }
+        outcome
     }
 
     fn retire(&self, pending: &PendingReview, outcome: ReviewOutcome) -> ReviewOutcome {

@@ -20,7 +20,7 @@ pub(crate) fn request_schema() -> Arc<Map<String, Value>> {
                 "description":"A new random ID for each new operation. Keep it for window_action_status."},
             "image_id":{"type":"string","pattern":ID_PATTERN,
                 "description":"The image_id of the newest capture_window picture."},
-            "operation":{"type":"string","enum":["click","scroll_up","scroll_down","set_text"]},
+            "operation":{"type":"string","enum":["click","scroll_up","scroll_down","set_text","focus_only"]},
             "x":{"type":"integer","minimum":0},"y":{"type":"integer","minimum":0},
             "text":{"type":"string","description":"Required for set_text. Leave it out for every other operation."}}}))
 }
@@ -36,15 +36,15 @@ fn schema(value: Value) -> Arc<Map<String, Value>> {
 }
 
 enum Picture {
-    Captured(ActionPicture),
+    Captured(ActionPicture,Option<String>),
     #[cfg(test)]
-    Fake { id: String, drawn: Instant },
+    Fake { id: String, drawn: Instant, app: Option<&'static str> },
 }
 
 impl Picture {
     fn id(&self) -> &str {
         match self {
-            Self::Captured(p) => p.id(),
+            Self::Captured(p,_) => p.id(),
             #[cfg(test)]
             Self::Fake { id, .. } => id,
         }
@@ -52,15 +52,23 @@ impl Picture {
 
     fn age_at(&self, now: Instant) -> Duration {
         match self {
-            Self::Captured(p) => p.age_at(now),
+            Self::Captured(p,_) => p.age_at(now),
             #[cfg(test)]
             Self::Fake { drawn, .. } => now.saturating_duration_since(*drawn),
         }
     }
 
+    fn app(&self) -> Option<&str> {
+        match self {
+            Self::Captured(_,app)=>app.as_deref(),
+            #[cfg(test)]
+            Self::Fake {app,..}=>*app,
+        }
+    }
+
     fn wire_fields(&self, point: [u32; 2]) -> Option<Map<String, Value>> {
         match self {
-            Self::Captured(p) => p.wire_fields(point),
+            Self::Captured(p,_) => p.wire_fields(point),
             #[cfg(test)]
             Self::Fake { .. } => (point[0] < 100 && point[1] < 100).then(||
                 json!({"point":point,"picture":[100,100],
@@ -123,13 +131,19 @@ impl WindowActions {
     }
 
     pub(crate) async fn capture(&self, source: &crate::ScreenSource) -> Result<ScreenImage, CaptureError> {
+        self.capture_for_app(source,None).await
+    }
+
+    pub(crate) async fn capture_for_app(&self, source: &crate::ScreenSource, app: Option<&str>) -> Result<ScreenImage, CaptureError> {
         let ticket = self.begin_capture(Instant::now())?;
-        let (image, picture) = match source {
+        let (mut image, picture) = match source {
             crate::ScreenSource::Native(screen) => screen.capture_for_action().await?,
+            crate::ScreenSource::Multi(_) => return Err(CaptureError::Unavailable),
             #[cfg(test)]
             crate::ScreenSource::Fake(screen) => (screen()?, None),
         };
-        self.retain(ticket, picture.map(Picture::Captured), Instant::now())?;
+        if let Some(app) = app { image.metadata["app"]=json!(app); }
+        self.retain(ticket, picture.map(|picture|Picture::Captured(picture,app.map(str::to_owned))), Instant::now())?;
         Ok(image)
     }
 
@@ -156,6 +170,7 @@ impl WindowActions {
             let Some(mut fields) = point.and_then(|point| picture.wire_fields(point)) else {
                 return refusal(Some(id), "PointRefused");
             };
+            if let Some(app)=picture.app() { fields.insert("app".into(),json!(app)); }
             fields.insert("action_id".into(), json!(id));
             fields.insert("operation".into(), json!(input.operation));
             if let Some(text) = input.text { fields.insert("text".into(), json!(text)); }
@@ -207,7 +222,7 @@ impl<'a> Request<'a> {
         let image = id_field(args, "image_id")?;
         let operation = args.get("operation")?.as_str()?;
         let text = match (operation, args.get("text")) {
-            ("click" | "scroll_up" | "scroll_down", None) => None,
+            ("click" | "scroll_up" | "scroll_down" | "focus_only", None) => None,
             ("set_text", Some(text)) => Some(text.as_str()?),
             _ => return None,
         };
@@ -232,6 +247,8 @@ fn with_next(mut value: Value, request: bool) -> Value {
     let next = match value["status"].as_str() {
         Some("PENDING") => "Call window_action_status with the same action_id. Never send the request again.",
         Some("SENT") => "Take a new picture and look at it. Sent does not mean saved or finished.",
+        Some("NOT_STARTED") if value["required_action"] == sora_commander_rust::broker_wire::window_action::TAKE_NEW_FOREGROUND_PICTURE =>
+            "The application was brought to the front, then the approved image no longer matched. The requested focus or text operation did not run. Ask the Owner to keep the application in front, call capture_window once and inspect the fresh image. Report what you see and wait for a new instruction. Do not resend; any new action requires a fresh image and its own Owner approval.",
         Some("NOT_STARTED") if value["required_action"] == "TAKE_NEW_PICTURE" =>
             "Nothing was done. Take a new picture before you decide.",
         Some("DENIED" | "TIMED_OUT") =>
@@ -282,10 +299,29 @@ mod tests {
         out
     }
     fn retain(host: &WindowActions, now: Instant) {
-        host.retain(host.begin_capture(now).unwrap(), Some(Picture::Fake {id: IMAGE.into(), drawn: now}), now).unwrap();
+        host.retain(host.begin_capture(now).unwrap(), Some(Picture::Fake {id: IMAGE.into(), drawn: now, app: None}), now).unwrap();
     }
     fn kept(host: &WindowActions) -> bool { host.state.lock().unwrap().picture.is_some() }
     fn open(host: &WindowActions) -> Option<String> { host.state.lock().unwrap().open.clone() }
+
+    #[tokio::test]
+    async fn window_action_focus_only_transport_has_no_text() {
+        let host = WindowActions::new(BrokerRead::with_window_exchange(move |plan,admit| {
+            let frame: Value = serde_json::from_slice(&plan.frame()[4..]).unwrap();
+            assert_eq!(frame["arguments"]["operation"],"focus_only");
+            assert!(frame["arguments"].get("text").is_none());
+            assert!(admit());
+            Ok(response(plan,json!({"status":"PENDING"})))
+        }));
+        retain(&host,Instant::now());
+        let mut focus = request(A);
+        focus.insert("operation".into(),json!("focus_only"));
+        let mut invalid = focus.clone();
+        invalid.insert("text".into(),Value::Null);
+        assert_eq!(host.request(invalid).await["error"],"InvalidArguments");
+        assert!(kept(&host));
+        assert_eq!(host.request(focus).await["status"],"PENDING");
+    }
 
     #[tokio::test]
     async fn window_action_preflight_order_consumption_and_age_boundaries() {
@@ -338,6 +374,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn window_action_multi_picture_binds_app_even_if_public_caller_tries_to_swap_it() {
+        let app="Synthetic.Editor_0123456789abc";
+        let host=WindowActions::new(BrokerRead::with_window_exchange(move |plan,admit| {
+            assert!(admit());
+            let frame:Value=serde_json::from_slice(&plan.frame()[4..]).unwrap();
+            assert_eq!(frame["arguments"]["app"],app);
+            Ok(response(plan,json!({"status":"PENDING"})))
+        }));
+        let now=Instant::now();
+        let ticket=host.begin_capture(now).unwrap();
+        host.retain(ticket,Some(Picture::Fake{id:IMAGE.into(),drawn:now,app:Some(app)}),now).unwrap();
+        let mut forged=request(A);
+        forged.insert("app".into(),json!("Synthetic.Other_0123456789abc"));
+        assert_eq!(host.request(forged).await["error"],"InvalidArguments");
+        assert_eq!(host.request(request(A)).await["status"],"PENDING");
+    }
+
+
+    #[tokio::test]
     async fn window_action_stores_one_picture_and_drops_it_on_failed_late_or_final_capture_paths() {
         let host = WindowActions::new(BrokerRead::with_window_exchange(|plan,admit| {
             assert!(admit());
@@ -361,15 +416,55 @@ mod tests {
         let old = host.begin_capture(now).unwrap();
         assert!(!kept(&host));
         retain(&host,now);
-        host.retain(old,Some(Picture::Fake{id:B.into(),drawn:now}),now).unwrap();
+        host.retain(old,Some(Picture::Fake {id:B.into(),drawn:now, app: None}),now).unwrap();
         assert_eq!(host.state.lock().unwrap().picture.as_ref().unwrap().id(),IMAGE);
         let failed = crate::ScreenSource::Fake(Arc::new(|| Err(CaptureError::Unavailable)));
         assert!(matches!(host.capture(&failed).await,Err(CaptureError::Unavailable)));
         assert!(!kept(&host));
         let ticket = host.begin_capture(now).unwrap();
-        assert_eq!(host.retain(ticket,Some(Picture::Fake{id:B.into(),drawn:now}),now+CAPTURE_BUDGET),
+        assert_eq!(host.retain(ticket,Some(Picture::Fake {id:B.into(),drawn:now, app: None}),now+CAPTURE_BUDGET),
                    Err(CaptureError::CaptureTimeout));
         assert!(!kept(&host));
+    }
+
+    #[tokio::test]
+    async fn window_action_foreground_change_requires_fresh_capture_and_new_explicit_request() {
+        use sora_commander_rust::broker_wire::window_action::TAKE_NEW_FOREGROUND_PICTURE;
+        let offers=Arc::new(AtomicUsize::new(0));
+        let calls=offers.clone();
+        let host=WindowActions::new(BrokerRead::with_window_exchange(move |plan,admit| {
+            assert!(admit());
+            let frame: Value=serde_json::from_slice(&plan.frame()[4..]).unwrap();
+            let result=if frame["action"]=="window_action_status" {
+                json!({"status":"NOT_STARTED","reason":"TARGET_CHANGED","required_action":TAKE_NEW_FOREGROUND_PICTURE})
+            } else {
+                calls.fetch_add(1,Ordering::SeqCst);
+                json!({"status":"PENDING"})
+            };
+            Ok(response(plan,result))
+        }));
+        let now=Instant::now();
+        retain(&host,now);
+        let mut first=request(A);
+        first.insert("operation".into(),json!("focus_only"));
+        assert_eq!(host.request(first).await["status"],"PENDING");
+        retain(&host,now); // A picture taken during review is too early.
+        let terminal=host.status(status(A)).await;
+        assert_eq!(terminal["required_action"],TAKE_NEW_FOREGROUND_PICTURE);
+        assert!(terminal["next"].as_str().unwrap().contains("wait for a new instruction"));
+        assert_eq!(terminal["auto_retry"],false);
+        assert!(!kept(&host) && open(&host).is_none());
+        assert_eq!(host.request(request(B)).await["error"],"PictureNotLatest");
+        assert_eq!(offers.load(Ordering::SeqCst),1);
+        let ticket=host.begin_capture(now).unwrap();
+        host.retain(ticket,Some(Picture::Fake {id:B.into(),drawn:now, app: None}),now).unwrap();
+        assert_eq!(host.status(status(A)).await,terminal); // Querying the old result does not invalidate the new picture.
+        assert!(kept(&host));
+        let mut fresh=request(B);
+        fresh.insert("image_id".into(),json!(B));
+        fresh.insert("operation".into(),json!("focus_only"));
+        assert_eq!(host.request(fresh).await["status"],"PENDING");
+        assert_eq!(offers.load(Ordering::SeqCst),2);
     }
 
     #[tokio::test]

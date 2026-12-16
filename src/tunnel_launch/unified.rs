@@ -5,15 +5,12 @@ use crate::windows_broker_pipe::{ExpectedBroker, WindowsPipeBackend};
 use std::{
     collections::BTreeMap,
     io::BufRead,
-    os::windows::process::CommandExt,
-    process::Child,
     sync::mpsc::{self, Receiver, TryRecvError},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
-use windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
-
+mod broker_spawn;
 mod client;
 #[cfg(test)]
 mod tests;
@@ -27,6 +24,8 @@ const BROKER_EXIT: Hold = Hold(21, "[HOLD] The owned Broker exited unexpectedly.
 const CLEANUP: Hold = Hold(22, "[HOLD] Clean shutdown was not confirmed. Check the Broker and tunnel locally. Do not retry commands or actions.");
 const READY: &[u8] = b"[READY] Owner Broker is running. DEV only. Press Ctrl+C here to stop it.";
 const STOPPED: &[u8] = b"[STOPPED] Owner Broker stopped.";
+const RECEIPTS_MSG: &str = "[INFO] Command receipts are saved for this run (request_id and final status only).";
+pub(super) const CONNECTED_MSG: &str = "[INFO] Owner Broker verified. Tunnel client started once. Press Ctrl+C here to stop both.";
 const POLL: Duration = Duration::from_millis(20);
 const START_BUDGET: Duration = Duration::from_secs(15);
 const STOP_BUDGET: Duration = Duration::from_secs(30);
@@ -41,16 +40,19 @@ fn child_environment(profile: &str, get: impl Fn(&str) -> Option<OsString>) -> E
     }).collect()
 }
 
-fn broker_command(checkout: &str, environment: &Environment) -> Command {
-    let mut command = Command::new(format!("{checkout}{BROKER_EXE}").replace('/', "\\"));
-    // Isolate only the Broker from console Ctrl+C, including the interval before
-    // its stop handler exists (journal/ledger startup). Private stdin EOF is
-    // durable even then. The client and its Host still share the parent console.
-    command.creation_flags(CREATE_NEW_PROCESS_GROUP)
-        .current_dir(checkout).args(["--owner-settings", checkout])
-        .env_clear().envs(environment).env("SORA_NEXT_WINDOW_ACTION_PILOT", "1")
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
-    command
+fn broker_command(checkout: &str, environment: &Environment, log_level: crate::commander_log_level::Level) -> broker_spawn::Spec {
+    let mut environment = environment.clone();
+    environment.insert("SORA_NEXT_WINDOW_ACTION_PILOT", "1".into());
+    environment.insert("SORA_NEXT_UNIFIED_SCREEN_APPS", "1".into());
+    environment.insert(crate::broker_main::Environment::UNIFIED_RECEIPTS_ENV, "1".into());
+    environment.insert(crate::commander_log_level::ENV, log_level.label().into());
+    environment.insert(broker_spawn::SEAL_ENV, "1".into());
+    broker_spawn::Spec {
+        executable: format!("{checkout}{BROKER_EXE}").replace('/', "\\").into(),
+        cwd: checkout.into(),
+        argv: vec!["--owner-settings".into(), checkout.into()],
+        environment,
+    }
 }
 
 pub(super) fn bind_child(command: &mut String, child: ExpectedBroker) -> Result<(), Hold> {
@@ -68,6 +70,7 @@ fn transcript(input: impl Read, app: &str, ready: mpsc::SyncSender<Result<(), Ho
     let expected = format!("[INFO] Window action pilot: on ({app})");
     let mut input = io::BufReader::new(input.take((MAX_REPORT + 1) as u64));
     let mut consumed = 0;
+    let mut sealed = false;
     let mut saw_ready = false;
     let mut announced = false;
     let mut stopped = false;
@@ -81,7 +84,10 @@ fn transcript(input: impl Read, app: &str, ready: mpsc::SyncSender<Result<(), Ho
         }
         if stopped || consumed > MAX_REPORT || !line.ends_with(b"\n") { return false; }
         let Some(line) = one_line(&line, MAX_REPORT) else { return false };
-        if line == READY && !saw_ready {
+        if !sealed {
+            if line != broker_spawn::SEALED { return false; }
+            sealed = true;
+        } else if line == READY && !saw_ready {
             saw_ready = true;
         } else if saw_ready && !announced && line.starts_with(b"[INFO] Window action pilot:") {
             // Keep draining the private stream after a refused app too. Dropping
@@ -126,7 +132,8 @@ fn supervise(session: &mut impl Session, emit: &mut impl FnMut(&str)) -> Result<
         if session.cancelled() { return Err(CANCELLED); }
         if Instant::now() >= deadline { return Err(NOT_READY); }
         session.spawn_client(child)?;
-        emit("[INFO] Owner Broker verified. Tunnel client started once. Press Ctrl+C here to stop both.");
+        emit(RECEIPTS_MSG);
+        emit(CONNECTED_MSG);
         session.monitor()
     })();
     let deadline = Instant::now() + STOP_BUDGET;
@@ -147,18 +154,37 @@ fn supervise(session: &mut impl Session, emit: &mut impl FnMut(&str)) -> Result<
 struct Native<'a> {
     ready: Checked<'a>,
     environment: Environment,
-    broker: Option<Child>,
+    log_level: crate::commander_log_level::Level,
+    broker: Option<broker_spawn::Broker>,
     report: Option<(Receiver<Result<(), Hold>>, JoinHandle<bool>)>,
     client: Option<client::ClientJob>,
 }
 
 fn interrupted() -> bool { STOP.load(std::sync::atomic::Ordering::SeqCst) }
 
-fn broker_live(broker: &mut Child) -> Result<(), Hold> {
-    match broker.try_wait() {
+fn broker_live(broker: &broker_spawn::Broker) -> Result<(), Hold> {
+    match broker_spawn::wait(broker.process.raw(), 0) {
         Ok(None) => Ok(()),
         _ => Err(BROKER_EXIT),
     }
+}
+
+fn await_broker_app(
+    messages: &Receiver<Result<(), Hold>>, deadline: Instant,
+    cancelled: impl Fn() -> bool, live: impl Fn() -> Result<(), Hold>,
+) -> Result<(), Hold> {
+    while Instant::now() < deadline {
+        if cancelled() { return Err(CANCELLED); }
+        match messages.try_recv() {
+            Ok(result) => return result,
+            Err(TryRecvError::Disconnected) => return Err(NOT_READY),
+            Err(TryRecvError::Empty) => {
+                live()?;
+                thread::sleep(POLL);
+            }
+        }
+    }
+    Err(NOT_READY)
 }
 
 impl Session for Native<'_> {
@@ -166,32 +192,22 @@ impl Session for Native<'_> {
 
     fn spawn_broker(&mut self) -> Result<ExpectedBroker, Hold> {
         let app = self.ready.screen_app.clone().ok_or(NOT_READY)?;
-        let mut command = broker_command(self.ready.input.checkout, &self.environment);
+        let command = broker_command(self.ready.input.checkout, &self.environment, self.log_level);
         if interrupted() { return Err(CANCELLED); }
-        let broker = self.broker.insert(command.spawn().map_err(|_| NOT_READY)?);
-        let output = broker.stdout.take().ok_or(NOT_READY)?;
+        let broker = self.broker.insert(broker_spawn::spawn(&command).map_err(|_| NOT_READY)?);
+        let output = broker.output.take().ok_or(NOT_READY)?;
         let (tx, rx) = mpsc::sync_channel(1);
         let reader = thread::Builder::new().name("broker-report".into())
             .spawn(move || transcript(output, &app, tx)).map_err(|_| NOT_READY)?;
         self.report = Some((rx, reader));
-        if broker.stdin.is_none() { return Err(NOT_READY); }
-        ExpectedBroker::inspect(broker.id(), broker).map_err(|_| NOT_READY)
+        ExpectedBroker::inspect(broker.process.pid, &broker.process).map_err(|_| NOT_READY)
     }
 
     fn await_app(&mut self, deadline: Instant) -> Result<(), Hold> {
         let (messages, _) = self.report.as_ref().ok_or(NOT_READY)?;
-        while Instant::now() < deadline {
-            if interrupted() { return Err(CANCELLED); }
-            match messages.try_recv() {
-                Ok(result) => return result,
-                Err(TryRecvError::Disconnected) => return Err(NOT_READY),
-                Err(TryRecvError::Empty) => {
-                    broker_live(self.broker.as_mut().ok_or(NOT_READY)?)?;
-                    thread::sleep(POLL);
-                }
-            }
-        }
-        Err(NOT_READY)
+        await_broker_app(messages, deadline, interrupted, || {
+            broker_live(self.broker.as_ref().ok_or(NOT_READY)?)
+        })
     }
 
     fn verify(&mut self, child: ExpectedBroker, deadline: Instant) -> Result<(), Hold> {
@@ -234,7 +250,7 @@ impl Session for Native<'_> {
 
     fn close_broker_input(&mut self) {
         // This is the only writer. No child in the client Job inherited it.
-        if let Some(child) = &mut self.broker { drop(child.stdin.take()); }
+        if let Some(child) = &mut self.broker { drop(child.stop.take()); }
     }
 
     fn stop_client(&mut self, ctrl: bool) -> Result<(), Hold> {
@@ -245,11 +261,11 @@ impl Session for Native<'_> {
     fn stopped(&mut self, deadline: Instant) -> Result<(), Hold> {
         let Some(child) = self.broker.as_mut() else { return Ok(()) };
         while Instant::now() < deadline {
-            let Some(code) = child.try_wait().map_err(|_| CLEANUP)? else {
+            let Some(code) = broker_spawn::wait(child.process.raw(), 0).map_err(|_| CLEANUP)? else {
                 thread::sleep(POLL);
                 continue;
             };
-            if !code.success() { return Err(CLEANUP); }
+            if code != 0 { return Err(CLEANUP); }
             if self.report.as_ref().is_some_and(|(_, worker)| worker.is_finished()) {
                 let (_, reader) = self.report.take().ok_or(CLEANUP)?;
                 return if reader.join().unwrap_or(false) { Ok(()) } else { Err(CLEANUP) };
@@ -264,8 +280,9 @@ impl Session for Native<'_> {
 pub(super) fn launch(
     ready: Checked<'_>, get: impl Fn(&str) -> Option<OsString>, emit: &mut impl FnMut(&str),
 ) -> Result<u8, Hold> {
+    let log_level = crate::commander_log_level::Level::parse(get(crate::commander_log_level::ENV).as_deref());
     let environment = child_environment(ready.profile, get);
-    let mut session = Native { ready, environment, broker: None, report: None, client: None };
+    let mut session = Native { ready, environment, log_level, broker: None, report: None, client: None };
     emit("[INFO] Starting the Owner Broker first. Only its verified pipe can open this tunnel.");
     let result = supervise(&mut session, emit);
     if result.is_ok() { emit("[STOPPED] Broker and tunnel stopped."); }

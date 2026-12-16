@@ -279,10 +279,12 @@ impl DisplayText {
         };
         let words = match (language,p.kind) {
             (Language::Ja,WindowActionKind::Click) => "印の部品を1回押す",
+            (Language::Ja,WindowActionKind::Focus) => "印の入力欄にフォーカスだけを移す。文字の入力や送信はしない",
             (Language::Ja,WindowActionKind::Down) => "印から下へ1回スクロールする",
             (Language::Ja,WindowActionKind::Up) => "印から上へ1回スクロールする",
             (Language::Ja,WindowActionKind::Text) => "印の欄の中身を全部、下の文字に置き換える",
             (Language::En,WindowActionKind::Click) => "Press the marked item once",
+            (Language::En,WindowActionKind::Focus) => "Focus the marked text field only. No typing or submission.",
             (Language::En,WindowActionKind::Down) => "Scroll down once from the mark",
             (Language::En,WindowActionKind::Up) => "Scroll up once from the mark",
             (Language::En,WindowActionKind::Text) => "Replace everything in the marked field with the text below",
@@ -303,8 +305,22 @@ impl DisplayText {
         labels.pending_id="Review ID:";
         labels.deny=words.reject;
         labels.approve=words.approve;
+        let overview=if p.comparison {
+            match language {
+                Language::Ja => [
+                    "画像が変わったため再確認",
+                    "左：前に承認した画像。右：今回確認する画像。対象箇所の周辺だけを表示します。",
+                    "前の操作は実行されていません。今回は右の画像だけを承認します。再び変わったら入力しません。",
+                ],
+                Language::En => [
+                    "Review again after the picture changed",
+                    "Left: previously approved picture. Right: new picture. Only the area around the target is shown.",
+                    "The earlier operation was not run. This approval applies only to the right-hand picture. If it changes again, no text is entered.",
+                ],
+            }
+        } else { [heading,caution,info] };
         Ok(Self {labels,header:ReviewKind::WindowAction.header(language),
-            overview:[heading,caution,info].map(str::to_owned).into(),rows,
+            overview:overview.map(str::to_owned).into(),rows,
             after_id:vec![expiry.into()],body:None,picture:Some(Arc::clone(&p.picture))})
     }
 

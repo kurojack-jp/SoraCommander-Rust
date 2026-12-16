@@ -57,6 +57,8 @@ fn window_action_wire_accepts_exact_fields_and_rejects_shape_errors() {
     copy["operation"]=json!("scroll_up");assert!(!accepts(&copy));
     copy.as_object_mut().unwrap().remove("text");assert!(accepts(&copy));
     copy["operation"]=json!("scroll_down");assert!(accepts(&copy));
+    copy["operation"]=json!("focus_only");assert!(accepts(&copy));
+    copy["text"]=Value::Null;assert!(!accepts(&copy));
 }
 #[test]
 fn window_action_plan_checks_shape_and_correlation_including_its_own_timeout() {
@@ -67,6 +69,11 @@ fn window_action_plan_checks_shape_and_correlation_including_its_own_timeout() {
         super::super::MAX_REPLY).unwrap();
     let good = timed_out(ID,"CLOSED");
     assert_eq!(plan.finish(&reply(good.clone())).unwrap(),good);
+    let foreground=foreground_picture_needed(ID);
+    assert_eq!(plan.finish(&reply(foreground.clone())).unwrap(),foreground);
+    let mut bad=foreground;
+    bad["reason"]=json!("NOT_SUPPORTED");
+    assert_eq!(plan.finish(&reply(bad)),Err(ExchangeError::Unconfirmed));
     for (key,value) in [("action_id",json!("1".repeat(32))),("title",json!("private")),
                          ("required_action",json!("TAKE_NEW_PICTURE"))] {
         let mut wrong = good.clone(); wrong[key] = value;

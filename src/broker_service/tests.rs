@@ -1293,3 +1293,452 @@ fn previous_output_and_recovery_need_the_archive_and_a_verified_owner() {
     assert_eq!(recovery["count"], 2);
     assert!(recovery["sessions"].as_array().unwrap().iter().all(|row| row.get("request_id").is_none()));
 }
+
+#[test]
+fn command_receipts_synthetic_broker_emits_one_terminal_receipt_not_a_poll_sample() {
+    use crate::command_receipts::{Lookup,Outcome,synthetic::{self,Arming,FakeDisk,Origin,Store,StopResult,TEST_NOW}};
+    let mut baseline=None;
+    for (origin,arming,expected) in [
+        (Origin::Local,Arming::Off,false),
+        (Origin::Tunnel,Arming::ExplicitLocal,false),
+        (Origin::Unverified,Arming::ExplicitLocal,false),
+        (Origin::Local,Arming::ExplicitLocal,true),
+    ] {
+        let disk=Arc::new(Mutex::new(FakeDisk::default()));
+        let (mut manager,probe)=review_test_manager(None,None);
+        let mut worker=synthetic::arm(arming,Store::new(disk.clone()),Arc::default(),||Some(TEST_NOW))
+            .map(|(capture,worker)| {manager.attach_receipt_fixture(capture);worker});
+        let mut fixture=Fixture::new(manager,FakeDialog(|_:DialogInput<'_>,_:&mut(dyn FnMut()->bool+Send)|Ok(DialogDecision::Approve)));
+        fixture.service.backend.set_receipt_origin(origin);
+        let mut command=fixture.command(RID);
+        command["background"]=json!(true);
+        command["argv"]=json!(["SYNTHETIC-DO-NOT-PERSIST-ARGUMENT"]);
+        let offered=fixture.call("run_command",command.clone());
+        assert_eq!(offered["status"],"REVIEW");
+        let reviewed=fixture.review_when_ready(&offered["pending_id"]);
+        assert_eq!(reviewed["status"],"RUNNING");
+        let awaited=fixture.call("await_command_result",json!({
+            "pending_id":offered["pending_id"],"wait_seconds":2.0}));
+        assert_eq!(awaited["status"],"COMPLETED");
+        let mut snapshot=fixture.call("request_status",json!({"request_id":RID}));
+        for _ in 0..20 {assert_eq!(fixture.call("request_status",json!({"request_id":RID})),snapshot);}
+        assert_eq!(fixture.call("run_command",command)["pending_id"],offered["pending_id"]);
+        assert!(fixture.service.shutdown().is_ok());
+        assert_eq!(probe.resume_count(),1);
+        // Compare the actual response from the OFF fixture with the other
+        // routes after removing just the freshly generated session identifier.
+        snapshot.as_object_mut().unwrap().remove("session_id");
+        if let Some(baseline)=&baseline {assert_eq!(&snapshot,baseline);} else {baseline=Some(snapshot);}
+        if let Some(worker)=worker.as_mut(){assert_eq!(worker.stop(),StopResult::Drained);}
+        let f=disk.lock().unwrap();
+        assert_eq!(f.writes,usize::from(expected));
+        if expected {
+            let bytes=f.bytes.as_ref().unwrap();
+            let v:Value=serde_json::from_slice(bytes).unwrap();
+            assert_eq!(v,json!({"records":[{"version":1,"kind":"command_request",
+                "request_id":RID,"outcome":"COMPLETED","observed_at_utc":TEST_NOW}]}));
+        } else {
+            assert!(f.bytes.is_none());
+            assert_eq!(f.reads,0);
+        }
+        drop(f);
+        // New reader and no worker: the lookup comes from fake published bytes.
+        assert_eq!(Store::new(disk).lookup(RID,TEST_NOW+1),Ok(if expected {
+            Lookup::Found{outcome:Outcome::Completed,observed_at_utc:TEST_NOW}
+        } else { Lookup::NotFound }));
+    }
+}
+
+#[test]
+fn command_receipts_synthetic_broker_monitor_unknown_is_never_promoted() {
+    use crate::command_receipts::{Lookup,Outcome,synthetic::{self,Arming,FakeDisk,Origin,Store,StopResult,TEST_NOW}};
+    let disk=Arc::new(Mutex::new(FakeDisk::default()));
+    let (mut manager,probe)=crate::broker_runner::tests::review_finish_unknown_test_manager();
+    let (capture,mut worker)=synthetic::arm(Arming::ExplicitLocal,Store::new(disk.clone()),Arc::default(),||Some(TEST_NOW)).unwrap();
+    manager.attach_receipt_fixture(capture);
+    let mut fixture=Fixture::new(manager,FakeDialog(|_:DialogInput<'_>,_:&mut(dyn FnMut()->bool+Send)|Ok(DialogDecision::Approve)));
+    fixture.service.backend.set_receipt_origin(Origin::Local);
+    let mut command=fixture.command(RID);
+    command["background"]=json!(false);
+    let offered=fixture.call("run_command",command.clone());
+    assert_eq!(offered["status"],"REVIEW");
+    let reply=fixture.call("await_command_result",json!({"pending_id":offered["pending_id"],"wait_seconds":3.0}));
+    assert_eq!(reply["status"],"OUTCOME_UNKNOWN");
+    assert_eq!(fixture.call("request_status",json!({"request_id":RID}))["status"],"OUTCOME_UNKNOWN");
+    let _=fixture.call("run_command",command);
+    assert!(fixture.service.shutdown().is_err());
+    assert_eq!(probe.resume_count(),1);
+    assert_eq!(worker.stop(),StopResult::Drained);
+    assert_eq!(Store::new(disk).lookup(RID,TEST_NOW),Ok(Lookup::Found{
+        outcome:Outcome::OutcomeUnknown,observed_at_utc:TEST_NOW}));
+}
+
+#[test]
+fn command_receipts_synthetic_broker_deny_and_resume_without_handoff_have_no_receipt() {
+    use crate::command_receipts::{Lookup,synthetic::{self,Arming,FakeDisk,Origin,Store,StopResult,TEST_NOW}};
+    for (decision,failure,wire,resumed) in [
+        (DialogDecision::Deny,None,"DENIED",0),
+        (DialogDecision::Approve,Some(LaunchPhase::Resumed),"OUTCOME_UNKNOWN",1),
+    ] {
+        let disk=Arc::new(Mutex::new(FakeDisk::default()));
+        let (mut manager,probe)=review_test_manager(failure,None);
+        let (capture,mut worker)=synthetic::arm(Arming::ExplicitLocal,Store::new(disk.clone()),Arc::default(),||Some(TEST_NOW)).unwrap();
+        manager.attach_receipt_fixture(capture);
+        let mut fixture=Fixture::new(manager,FakeDialog(move|_:DialogInput<'_>,_:&mut(dyn FnMut()->bool+Send)|Ok(decision)));
+        fixture.service.backend.set_receipt_origin(Origin::Local);
+        let mut command=fixture.command(RID);
+        command["background"]=json!(false);
+        let offered=fixture.call("run_command",command.clone());
+        assert_eq!(offered["status"],"REVIEW");
+        assert_eq!(fixture.review_when_ready(&offered["pending_id"])["status"],wire);
+        if resumed==1 {
+            assert_eq!(fixture.call("request_status",json!({"request_id":RID}))["status"],wire);
+        }
+        let _=fixture.call("run_command",command);
+        let _=fixture.service.shutdown(); // the failed launch is still handled by the original guard
+        assert_eq!(probe.resume_count(),resumed);
+        assert_eq!(worker.stop(),StopResult::Drained);
+        assert_eq!(disk.lock().unwrap().reads,0);
+        // Resumed-without-handoff is not a claim that nothing happened.
+        assert_eq!(Store::new(disk).lookup(RID,TEST_NOW),Ok(Lookup::NotFound));
+    }
+}
+
+#[test]
+fn command_receipts_synthetic_broker_two_near_simultaneous_finishes_both_save() {
+    use crate::command_receipts::{Lookup,Outcome,synthetic::{self,Arming,FakeDisk,Origin,Store,StopResult,TEST_NOW}};
+    let disk=Arc::new(Mutex::new(FakeDisk::default()));
+    let (mut manager,probe)=review_io_test_manager([Vec::new(),Vec::new()]);
+    let (capture,mut worker)=synthetic::arm(Arming::ExplicitLocal,Store::new(disk.clone()),
+        Arc::default(),||Some(TEST_NOW)).unwrap();
+    manager.attach_receipt_fixture(capture.clone());
+    let mut fixture=Fixture::new(manager,FakeDialog(|_:DialogInput<'_>,_:&mut(dyn FnMut()->bool+Send)|Ok(DialogDecision::Approve)));
+    fixture.service.backend.set_receipt_origin(Origin::Local);
+    let mut pending=Vec::new();
+    for id in [RID,PID] {
+        let mut command=fixture.command(id);
+        command["background"]=json!(true);
+        command["argv"]=json!([id]);
+        let offered=fixture.call("run_command",command);
+        assert_eq!(offered["status"],"REVIEW");
+        let reviewed=fixture.review_when_ready(&offered["pending_id"]);
+        assert_eq!(reviewed["status"],"RUNNING");
+        pending.push(offered["pending_id"].clone());
+    }
+    assert_eq!(probe.resume_count(),2);
+    // One synthetic transition makes both distinct job monitors observe exit.
+    probe.finish();
+    for id in pending {
+        let completed=fixture.call("await_command_result",json!({"pending_id":id,"wait_seconds":2.0}));
+        assert_eq!(completed["status"],"COMPLETED");
+    }
+    assert!(fixture.service.shutdown().is_ok());
+    assert_eq!(worker.stop(),StopResult::Drained);
+    assert_eq!(capture.unconfirmed_count(),0);
+    assert_eq!(disk.lock().unwrap().writes,2);
+    let store=Store::new(disk);
+    for id in [RID,PID] {
+        assert_eq!(store.lookup(id,TEST_NOW),Ok(Lookup::Found{
+            outcome:Outcome::Completed,observed_at_utc:TEST_NOW}));
+    }
+}
+
+
+#[test]
+fn command_receipts_unified_broker_first_pending_and_original_handoff_win() {
+    use crate::command_receipts::{Lookup, Outcome, synthetic::{self, FakeDisk, Origin, Store, StopResult,
+        TEST_NOW, unified::{self, Answer, Peer, Process}}};
+    for (initial_proof, invalidate_before, restart_after, want_receipt) in [
+        (false, false, false, false), // duplicate with proof cannot upgrade
+        (true, false, false, true),   // duplicate without proof cannot downgrade
+        (true, true, false, false),   // pending is not handoff; loss while approval is open
+        (true, false, true, true),   // already handed off; successor cannot save
+    ] {
+        let broker = Process(1, 11);
+        let client = Process(2, 22);
+        let host = Process(3, 33);
+        let gate = unified::arm(true, broker, client).unwrap();
+        let peer = Peer { process: host, parent: client, same_owner: true, in_exact_job: true,
+            pinned_image: true, live: true };
+        let proof = gate.attest(peer, 1, Answer { broker, challenge: 1, process: host, elapsed_ms: 1 });
+        assert!(matches!(proof, Origin::VerifiedTunnel(_)));
+
+        let disk = Arc::new(Mutex::new(FakeDisk::default()));
+        let revocation = gate.clone();
+        let (mut manager, probe) = review_io_test_manager([Vec::new(), Vec::new()]);
+        let (write_started, write_seen) = std::sync::mpsc::channel();
+        let (release_write, unblock_write) = std::sync::mpsc::channel();
+        let mut store = Store::new(disk.clone());
+        store.pause_publish = Some((write_started, unblock_write));
+        let (capture, mut worker) = synthetic::arm_unified(Some(gate.clone()), store, Arc::default(),
+            || Some(TEST_NOW)).unwrap();
+        manager.attach_receipt_fixture(capture);
+        let mut fixture = Fixture::new(manager, FakeDialog(move |_:DialogInput<'_>,_:&mut(dyn FnMut()->bool+Send)| {
+            if invalidate_before { revocation.invalidate(); }
+            Ok(DialogDecision::Approve)
+        }));
+        fixture.service.backend.set_receipt_origin(if initial_proof { proof.clone() } else { Origin::Unverified });
+        let mut command = fixture.command(RID);
+        command["background"] = json!(true);
+        let offered = fixture.call("run_command", command.clone());
+        assert_eq!(offered["status"], "REVIEW");
+        fixture.service.backend.set_receipt_origin(if initial_proof { Origin::Unverified } else { proof });
+        assert_eq!(fixture.call("run_command", command.clone())["pending_id"], offered["pending_id"]);
+        let reviewed = fixture.review_when_ready(&offered["pending_id"]);
+        assert_eq!(reviewed["status"], "RUNNING");
+
+        let later = if restart_after {
+            gate.invalidate();
+            let replacement = Process(4, 44);
+            let origin = gate.attest(Peer { process: replacement, ..peer }, 2,
+                Answer { broker, challenge: 2, process: replacement, elapsed_ms: 1 });
+            assert!(matches!(origin, Origin::Unverified));
+            fixture.service.backend.set_receipt_origin(origin);
+            let mut next = fixture.command(PID);
+            next["background"] = json!(true);
+            let offered = fixture.call("run_command", next);
+            assert_eq!(offered["status"], "REVIEW");
+            assert_eq!(fixture.review_when_ready(&offered["pending_id"])["status"], "RUNNING");
+            Some(offered["pending_id"].clone())
+        } else { None };
+        probe.finish();
+        for id in std::iter::once(offered["pending_id"].clone()).chain(later) {
+            assert_eq!(fixture.call("await_command_result", json!({"pending_id":id,"wait_seconds":3.0}))["status"],
+                "COMPLETED");
+        }
+        for _ in 0..20 {
+            assert_eq!(fixture.call("request_status", json!({"request_id":RID}))["status"], "COMPLETED");
+        }
+        assert_eq!(fixture.call("run_command", command)["pending_id"], offered["pending_id"]);
+        assert!(fixture.service.shutdown().is_ok());
+        if want_receipt {
+            write_seen.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            release_write.send(()).unwrap();
+        }
+        assert_eq!(worker.stop(), StopResult::Drained);
+        assert_eq!(probe.resume_count(), 1 + usize::from(restart_after));
+        assert_eq!(disk.lock().unwrap().writes, usize::from(want_receipt));
+        let migrated = Store::new(disk);
+        assert_eq!(migrated.lookup(RID, TEST_NOW), Ok(if want_receipt {
+            Lookup::Found { outcome: Outcome::Completed, observed_at_utc: TEST_NOW }
+        } else { Lookup::NotFound }));
+        assert_eq!(migrated.lookup(PID, TEST_NOW), Ok(Lookup::NotFound));
+    }
+}
+
+
+#[test]
+fn command_receipt_status_passes_host_wire_and_preserves_off_bytes() {
+    use crate::{broker_wire::{Observation, PreparedCall, ReadCall}, command_receipts::{Outcome, Receipt}};
+    let mut f = reply_fixtures();
+    let args = json!({"request_id":RID});
+    let request = frame("request_status", 0x99, args);
+    let expected = encode_frame(&json!({"v":VERSION,"action":"request_status","call_id":format!("{:032x}",0x99),
+        "result":{"status":"UNKNOWN","request_id":RID}}), MAX_REPLY).unwrap();
+    assert_eq!(f.service.handle(&request), expected);
+    f.service.backend.test_receipt_lookup = Some(Box::new(|id| match id {
+        RID => Ok(Some(Receipt::new(id, Outcome::ReviewExpired, 123).unwrap())),
+        PID => Ok(None),
+        _ => Err(()),
+    }));
+    let wire = PreparedCall::new(&"a".repeat(32), ReadCall::RequestStatus(RID)).unwrap()
+        .exchange_once(|bytes| Ok(f.service.handle(bytes)));
+    let Observation::Reply(value) = wire else { panic!("receipt did not pass Host reply validation"); };
+    assert_eq!(Value::Object(value), json!({"request_id":RID,"status":"RECORDED",
+        "recorded_outcome":"REVIEW_EXPIRED","observed_at_utc":123,"source":"RECEIPT",
+        "origin_verified":false,"auto_retry":false}));
+    assert_eq!(f.call("request_status", json!({"request_id":PID})),
+        json!({"status":"UNKNOWN","request_id":PID,"receipt":"NOT_FOUND"}));
+    let missing = "4".repeat(32);
+    assert_eq!(f.call("request_status", json!({"request_id":missing})),
+        json!({"status":"UNKNOWN","request_id":missing,"receipt":"UNAVAILABLE"}));
+}
+
+#[test]
+fn command_receipt_status_never_looks_up_pending_or_retained_requests() {
+    let (manager, probe) = review_io_test_manager([Vec::new(), Vec::new()]);
+    let (release, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let mut f = Fixture::new(manager, FakeDialog(move |_: DialogInput<'_>, guard: &mut (dyn FnMut() -> bool + Send)| {
+        assert!(guard());
+        wait.lock().unwrap().recv_timeout(FIXTURE_WAIT).unwrap();
+        Ok(DialogDecision::Approve)
+    }));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    f.service.backend.test_receipt_lookup = Some(Box::new(move |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+        Err(())
+    }));
+    let mut args = f.command(RID);
+    args["background"] = json!(true);
+    let offer = f.call("run_command", args);
+    assert_eq!(offer["status"],"REVIEW");
+    let pending = f.call("request_status", json!({"request_id":RID}));
+    release.send(()).unwrap();
+    assert_eq!(pending["status"],"PENDING");
+    assert_eq!(f.review_when_ready(&offer["pending_id"])["status"],"RUNNING");
+    probe.finish();
+    let deadline = Instant::now() + FIXTURE_WAIT;
+    loop {
+        let reply = f.call("request_status", json!({"request_id":RID}));
+        if reply["status"] == "COMPLETED" { break; }
+        assert_eq!(reply["status"],"RUNNING");
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+#[ignore = "opens a native private snapshot and a synthetic lease under target"]
+fn command_receipts_live_reopens_completed_and_denied_without_running_again() {
+    use crate::{command_receipts::live::Worker, owner_storage::ensure_owner_storage};
+    const DENIED_ID: &str = "bb111111111111111111111111111111";
+    const MISSING_ID: &str = "cc111111111111111111111111111111";
+    let parent = fixture();
+    let storage = ensure_owner_storage(&parent).expect("synthetic Owner storage");
+    let lease_name = format!(r"Local\SoraCommanderReceiptRestart.{}",
+        parent.file_name().unwrap().to_string_lossy());
+    let (worker, ingress) = Worker::start_native_fixture(storage.clone(), lease_name.clone());
+    let shown = Arc::new(AtomicUsize::new(0));
+    let shown_in_dialog = shown.clone();
+    let (manager, probe) = review_test_manager(None, None);
+    let mut first = Fixture::new(manager, FakeDialog(
+        move |_: DialogInput<'_>, _: &mut (dyn FnMut() -> bool + Send)| {
+            Ok(if shown_in_dialog.fetch_add(1, Ordering::SeqCst) == 0 {
+                DialogDecision::Approve
+            } else {
+                DialogDecision::Deny
+            })
+        },
+    ));
+    assert!(first.service.set_command_receipts(ingress.clone()));
+    let mut command = first.command(RID);
+    command["background"] = json!(true);
+    let submitted = first.call("run_command", command);
+    assert_eq!(submitted["status"], "REVIEW");
+    assert_eq!(first.review_when_ready(&submitted["pending_id"])["status"], "RUNNING");
+    let completed = first.call("await_command_result",
+        json!({"pending_id":submitted["pending_id"],"wait_seconds":2.0}));
+    assert_eq!(completed["status"], "COMPLETED");
+    let mut denied = first.command(DENIED_ID);
+    denied["background"] = json!(true);
+    let submitted = first.call("run_command", denied);
+    assert_eq!(submitted["status"], "REVIEW");
+    assert_eq!(first.review_when_ready(&submitted["pending_id"])["status"], "DENIED");
+
+    // Completion is visible to the service before the monitor necessarily
+    // enqueues its receipt. Observe both publications before closing ingress.
+    let deadline = Instant::now() + FIXTURE_WAIT;
+    while worker.published_count() < 2 {
+        assert!(Instant::now() < deadline, "synthetic receipt publication deadline");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(probe.resume_count(), 1);
+    assert_eq!(shown.load(Ordering::SeqCst), 2);
+    assert!(first.service.shutdown().is_ok());
+    drop(first);
+    drop(ingress);
+    assert_eq!(worker.stop(), 0);
+
+    let (worker, ingress) = Worker::start_native_fixture(storage, lease_name);
+    let unexpected = Arc::new(AtomicUsize::new(0));
+    let unexpected_in_dialog = unexpected.clone();
+    let (manager, probe) = review_test_manager(None, None);
+    let mut second = Fixture::new(manager, FakeDialog(
+        move |_: DialogInput<'_>, _: &mut (dyn FnMut() -> bool + Send)| {
+            unexpected_in_dialog.fetch_add(1, Ordering::SeqCst);
+            Ok(DialogDecision::Deny)
+        },
+    ));
+    assert!(second.service.set_command_receipts(ingress));
+    for (id, outcome) in [(RID, "COMPLETED"), (DENIED_ID, "DENIED")] {
+        let response = second.call("request_status", json!({"request_id":id}));
+        assert_eq!(response["request_id"], id);
+        assert_eq!(response["status"], "RECORDED");
+        assert_eq!(response["recorded_outcome"], outcome);
+        assert_eq!(response["source"], "RECEIPT");
+        assert_eq!(response["origin_verified"], false);
+        assert_eq!(response["auto_retry"], false);
+        assert!(response["observed_at_utc"].as_u64().is_some());
+    }
+    assert_eq!(second.call("request_status", json!({"request_id":MISSING_ID})),
+        json!({"request_id":MISSING_ID,"status":"UNKNOWN","receipt":"NOT_FOUND"}));
+    assert_eq!(probe.resume_count(), 0);
+    assert_eq!(unexpected.load(Ordering::SeqCst), 0);
+    assert!(second.service.shutdown().is_ok());
+    drop(second);
+    assert_eq!(worker.stop(), 0);
+}
+
+
+#[test]
+#[ignore = "opens a native private snapshot and a synthetic lease under target"]
+fn command_receipts_live_reopens_cancelled_after_broker_shutdown() {
+    use crate::{command_receipts::live::Worker, owner_storage::ensure_owner_storage};
+
+    // Keep this fixture tied to Native::shutdown without starting a Broker
+    // listener: no closure before the jobs are stopped, and one stop after.
+    let native = include_str!("../broker_main/native.rs")
+        .split_once("fn shutdown(&mut self, mut server: NativeServer)")
+        .expect("native shutdown").1
+        .split_once("fn release(").expect("end of native shutdown").0;
+    let (before, after) = native.split_once("let result = server.broker.shutdown();")
+        .expect("native Broker shutdown");
+    assert!(!before.contains("receipts"), "receipt ingress must stay open while jobs stop");
+    assert_eq!(after.matches("receipts.stop()").count(), 1);
+
+    let parent = fixture();
+    let storage = ensure_owner_storage(&parent).expect("synthetic Owner storage");
+    let lease_name = format!(r"Local\SoraCommanderReceiptCancel.{}",
+        parent.file_name().unwrap().to_string_lossy());
+    let (worker, ingress) = Worker::start_native_fixture(storage.clone(), lease_name.clone());
+    let (manager, probe) = review_io_test_manager([Vec::new(), Vec::new()]);
+    let mut first = Fixture::new(manager, FakeDialog(
+        |_: DialogInput<'_>, keep_open: &mut (dyn FnMut() -> bool + Send)| {
+            assert!(keep_open());
+            Ok(DialogDecision::Approve)
+        },
+    ));
+    assert!(first.service.set_command_receipts(ingress));
+    let mut command = first.command(RID);
+    command["background"] = json!(true);
+    let offer = first.call("run_command", command);
+    assert_eq!(offer["status"], "REVIEW");
+    assert_eq!(first.review_when_ready(&offer["pending_id"])["status"], "RUNNING");
+    assert_eq!(first.call("request_status", json!({"request_id":RID}))["status"], "RUNNING");
+    assert_eq!(probe.resume_count(), 1);
+    assert_eq!(probe.terminate_count(), 0);
+    assert_eq!(worker.published_count(), 0);
+
+    let shutdown = first.service.shutdown();
+    assert_eq!(worker.stop(), 0);
+    assert!(shutdown.is_ok());
+    assert_eq!(probe.terminate_count(), 1);
+    drop(first);
+
+    let (worker, ingress) = Worker::start_native_fixture(storage, lease_name);
+    let dialogs = Arc::new(AtomicUsize::new(0));
+    let shown = dialogs.clone();
+    let (manager, probe) = review_test_manager(None, None);
+    let mut reopened = Fixture::new(manager, FakeDialog(
+        move |_: DialogInput<'_>, _: &mut (dyn FnMut() -> bool + Send)| {
+            shown.fetch_add(1, Ordering::SeqCst);
+            Ok(DialogDecision::Deny)
+        },
+    ));
+    assert!(reopened.service.set_command_receipts(ingress));
+    let reply = reopened.call("request_status", json!({"request_id":RID}));
+    assert_eq!(reply["request_id"], RID);
+    assert_eq!(reply["status"], "RECORDED");
+    assert_eq!(reply["recorded_outcome"], "CANCELLED");
+    assert_eq!(reply["source"], "RECEIPT");
+    assert_eq!(reply["origin_verified"], false);
+    assert_eq!(reply["auto_retry"], false);
+    assert_eq!(probe.resume_count(), 0);
+    assert_eq!(dialogs.load(Ordering::SeqCst), 0);
+    let shutdown = reopened.service.shutdown();
+    assert_eq!(worker.stop(), 0);
+    assert!(shutdown.is_ok());
+}

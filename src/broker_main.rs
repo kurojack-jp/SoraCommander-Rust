@@ -38,6 +38,9 @@ pub struct Environment {
     pub source_review_pilot: bool,
     pub interactive_pilot: bool,
     pub window_action_pilot: bool,
+    pub unified_screen_apps: bool,
+    unified_receipts: bool,
+    pub(crate) log_level: crate::commander_log_level::Level,
     pub interactive_python: Option<PathBuf>,
     #[cfg(test)]
     synthetic_lease: Option<String>,
@@ -46,6 +49,17 @@ pub struct Environment {
 }
 
 impl Environment {
+    pub const LOG_LEVEL_ENV: &'static str = crate::commander_log_level::ENV;
+    pub const UNIFIED_RECEIPTS_ENV: &'static str = "SORA_NEXT_UNIFIED_RECEIPTS";
+
+    pub fn configure_unified_receipts(&mut self, value: Option<&OsStr>, sealed: bool) {
+        self.unified_receipts = sealed && value.is_some_and(|value| value == "1");
+    }
+
+    pub fn configure_log_level(&mut self, value: Option<&OsStr>) {
+        self.log_level = crate::commander_log_level::Level::parse(value);
+    }
+
     pub fn source_review_opt_in(value: Option<&OsStr>) -> bool {
         value.is_some_and(|value| value == "1")
     }
@@ -102,7 +116,7 @@ pub fn run(
     mut stderr: impl Write,
     environment: Environment,
 ) -> u8 {
-    run_with(&mut Native, args, stdin.into(), &mut stdout, &mut stderr, &environment)
+    run_with(&mut Native::new(environment.unified_receipts), args, stdin.into(), &mut stdout, &mut stderr, &environment)
 }
 
 enum Mode {
@@ -203,6 +217,7 @@ trait Startup {
     fn language(&mut self, profile: &str) -> Result<WindowLanguage, &'static str>;
     fn roots(&mut self, checkout: &str, profile: &str) -> Result<Roots, &'static str>;
     fn window_action_app(&mut self, profile: &str) -> Option<Vec<u8>>;
+    fn unified_screen_apps(&mut self, _: &str) -> Option<String> { None }
     fn storage(&mut self, parent: &Path) -> Result<PathBuf, StorageError>;
     fn journal(&mut self, storage: &Path, archive: bool) -> Result<Self::Journal, JournalError>;
     fn ledger(&mut self, storage: &Path) -> Result<Self::Ledger, LedgerError>;
@@ -363,7 +378,9 @@ fn serve(
     let interactive = env.interactive_pilot.then_some(env.interactive_python.as_deref()).flatten()
         .and_then(crate::broker_runner::InteractivePython::pin);
     let interactive_status = if interactive.is_some() { "on" } else { "off" };
-    let window_app=if env.window_action_pilot {
+    let window_app=if env.window_action_pilot && env.unified_screen_apps {
+        startup.unified_screen_apps(profile)
+    } else if env.window_action_pilot {
         startup.window_action_app(profile).and_then(|bytes|crate::tunnel_launch::parse_screen_app(&bytes).ok())
     } else {None};
     let (server, pilot_enabled) = startup.server(owner, name, language, roots, ledger, journal, env, interactive, window_app.clone())

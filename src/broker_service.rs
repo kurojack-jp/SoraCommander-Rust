@@ -78,6 +78,10 @@ impl BrokerService {
         self.backend.enable_text_pilot(root, create)
     }
 
+    pub(crate) fn set_command_receipts(&mut self, ingress: crate::command_receipts::live::Ingress) -> bool {
+        self.backend.set_command_receipts(ingress)
+    }
+
     pub(crate) fn enable_source_review(&mut self) {
         self.backend.enable_source_review()
     }
@@ -86,8 +90,10 @@ impl BrokerService {
         self.backend.enable_interactive(python);
     }
 
-    pub(crate) fn enable_window_action(&mut self, app: String, owner: crate::broker_link::OwnerEvidence) {
-        self.backend.enable_window_action(app, owner);
+    pub(crate) fn enable_window_action(&mut self, app: String, owner: crate::broker_link::OwnerEvidence,
+        log: Option<crate::window_action_log::Sink>,
+    ) {
+        self.backend.enable_window_action(app, owner, log);
     }
 
     /// Raw wire adapter. The pipe authenticates and independently disconnects

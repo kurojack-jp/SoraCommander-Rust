@@ -236,6 +236,12 @@ pub(crate) fn review_test_manager(
     (JobManager::with_spawner(open(&path), Box::new(fake)), ReviewProbe(probe))
 }
 
+pub(crate) fn review_finish_unknown_test_manager() -> (JobManager, ReviewProbe) {
+    let probe=Probe::new(FakeProcess{code:Some(0),close_error:true,..Default::default()});
+    let path=fixture().join(LEDGER_NAME);
+    (JobManager::with_spawner(open(&path),Box::new(Fake::new(&probe))),ReviewProbe(probe))
+}
+
 pub(crate) fn review_io_test_manager(data: [Vec<u8>; 2]) -> (JobManager, ReviewProbe) {
     let probe = Probe::new(FakeProcess { data, active: 1, ..Default::default() });
     let fake = Fake::new(&probe);

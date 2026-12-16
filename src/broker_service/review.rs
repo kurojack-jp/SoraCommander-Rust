@@ -73,6 +73,8 @@ pub(super) struct Dispatcher {
     pub(super) activity: Arc<ActivityStore>,
     shared: Arc<Shared>,
     epoch: Instant,
+    #[cfg(test)]
+    pub(super) receipt_origin: crate::command_receipts::synthetic::Origin,
 }
 
 impl Dispatcher {
@@ -82,7 +84,9 @@ impl Dispatcher {
             store.invalidate();
             store
         }, |jobs| jobs.activity());
-        Self { review: Arc::new(review), activity, shared: Arc::default(), epoch: Instant::now() }
+        Self { review: Arc::new(review), activity, shared: Arc::default(), epoch: Instant::now(),
+            #[cfg(test)]
+            receipt_origin:Default::default() }
     }
 
     pub(super) fn retire_reviews(&self) {
@@ -159,10 +163,13 @@ impl Dispatcher {
         let expires_at = launch.as_ref().map(|launch| launch.expires_at);
         let active_id = ReviewId { pending: id.to_owned(), request: pending.command().request_id().to_owned(), expires_at };
         let worker_id = active_id.clone();
+        // Injected by the synthetic fixture, never derived from wire fields.
+        #[cfg(test)]
+        let receipt_origin=self.receipt_origin.clone();
         let worker = thread::Builder::new().name("sora-review-dispatch".into()).spawn(move || {
             let result = catch_unwind(AssertUnwindSafe(|| project(match launch {
                 Some(launch) => review.review_bound_interactive(&worker_id.pending, binding, launch),
-                None => review.review_bound(&worker_id.pending, binding),
+                None => review.review_bound(&worker_id.pending,binding,#[cfg(test)] receipt_origin),
             })))
                 .unwrap_or_else(|_| json!({"status": "OUTCOME_UNKNOWN", "error": "OwnerConfirmationUnavailable",
                     "stage": "LAUNCH", "reason": "LAUNCH_UNKNOWN", "approval_state": "UNKNOWN",

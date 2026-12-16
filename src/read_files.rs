@@ -126,6 +126,9 @@ fn denied_name(part: &str) -> bool {
         "private_keys", "private-keys", "private_key", "private-key",
         "node_modules", "__pycache__", "venv", "auth.json", "oauth.json", "api-keys.json",
         "apikeys.json", "id_rsa", "id_ed25519", "id_dsa", "id_ecdsa",
+        // Keep receipt artifacts out of the shared file/Git boundary even
+        // when someone offers a path outside the usual local profile.
+        "soracommanderrust", "command-receipts-v1.json",
         "start-sora-commander.cmd", "state", "runtime", "logs", "temp", "soracommandernext",
     ];
     const PREFIXES: &[&str] = &[
@@ -918,6 +921,59 @@ fn info_stamp(info: &BY_HANDLE_FILE_INFORMATION) -> (u64, u64) {
 #[cfg(test)]
 mod command_root_tests {
     use super::*;
+
+    #[test]
+
+    fn command_receipts_shared_path_policy_refuses_leaf_and_private_directory() {
+        for name in ["soracommanderrust", "SoraCommanderRust", "COMMAND-RECEIPTS-V1.JSON",
+            "command-receipts-v1.json", ".sora-session-synthetic.tmp"]
+        {
+            assert!(denied_name(name),"{name}");
+        }
+        assert!(!denied_name("SoraCommander-Rust"));
+    }
+
+    #[test]
+
+    fn command_receipts_shared_routes_hide_synthetic_file_and_siblings() {
+        use crate::broker_runner::tests::fixture;
+        let directory=fixture();
+        let visible=directory.join("visible.txt");
+        let store=directory.join("SoraCommanderRust");
+        let receipt=directory.join("COMMAND-RECEIPTS-V1.JSON");
+        let nested=store.join("nested.txt");
+        std::fs::create_dir(&store).unwrap();
+        for path in [&visible,&receipt,&nested] {
+            std::fs::write(path,"receipt-synthetic-test-marker").unwrap();
+        }
+        let path=directory.to_str().unwrap();
+        let roots=ReadRoots::from_args(["--read-root".to_owned(),path.to_owned()]).unwrap();
+        for protected in [&receipt,&nested] {
+            let p=protected.to_str().unwrap();
+            assert_eq!(roots.read_text(p,1024).unwrap_err(),DENIED);
+            assert_eq!(roots.read_lines(p,1,1).unwrap_err(),DENIED);
+            assert_eq!(roots.read_page(p,0,1024).unwrap_err(),DENIED);
+            assert_eq!(roots.read_chunk(p,0,1024).unwrap_err(),DENIED);
+            assert_eq!(roots.sha256_file(p).unwrap_err(),DENIED);
+            assert_eq!(roots.path_info(p).unwrap_err(),DENIED);
+            assert!(roots.read_image(p).is_err());
+        }
+        for result in [
+            roots.list_folder(path,10,2).unwrap(),
+            roots.list_folder_page(path,0,10).unwrap(),
+            roots.find_files(path,"receipt",10,2).unwrap(),
+            roots.search_code(path,"receipt-synthetic-test-marker",10,2).unwrap(),
+        ] {
+            let json=serde_json::to_string(&result).unwrap().to_ascii_lowercase();
+            assert!(!json.contains("command-receipts") && !json.contains("soracommanderrust")
+                && !json.contains("nested.txt"));
+        }
+        assert!(roots.read_text(visible.to_str().unwrap(),1024).is_ok());
+        drop(roots);
+        for file in [&visible,&receipt,&nested] { std::fs::remove_file(file).unwrap(); }
+        std::fs::remove_dir(&store).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
 
     #[test]
     fn overlap_uses_volume_and_components_across_drive_letters() {

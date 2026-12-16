@@ -22,7 +22,7 @@ impl WindowAction {
     }
 
     pub const fn optional(self) -> &'static [&'static str] {
-        match self { Self::Request => &["text"], Self::Status => &["wait_seconds"] }
+        match self { Self::Request => &["text","app"], Self::Status => &["wait_seconds"] }
     }
 
     pub fn accepts(self, args: &Map<String,Value>) -> bool {
@@ -61,7 +61,9 @@ impl WindowAction {
             "DENIED" | "OUTCOME_UNKNOWN" | "UNKNOWN" => r.len() == keys+1 && next == Some("REPORT_AND_WAIT"),
             "TIMED_OUT" => r.len() == keys+2 && matches!(why,Some("EXPIRED"|"CLOSED"))
                 && next == Some("REPORT_AND_WAIT"),
-            "NOT_STARTED" => r.len() == keys+2 && why.and_then(next_for_reason).is_some_and(|n| Some(n)==next),
+            "NOT_STARTED" => r.len() == keys+2 &&
+                (why.and_then(next_for_reason).is_some_and(|n| Some(n)==next)
+                    || (why==Some("TARGET_CHANGED") && next==Some(TAKE_NEW_FOREGROUND_PICTURE))),
             "REFUSED" => r.len() == keys+1 && matches!(r.get("error").and_then(Value::as_str), Some(
                 "WindowActionOff"|"InvalidArguments"|"ActionIdConflict"|"Busy"|"ActionLimit"|"HostUnavailable"|
                 "BrokerStopping"|"DuplicateBrokerCall"|"BrokerCallGuardFull")),
@@ -112,6 +114,7 @@ pub(crate) fn status_wait(args: &Map<String,Value>) -> Option<Duration> {
 pub(crate) struct Submission {
     pub(crate) id: String,
     pub(crate) operation: Operation,
+    pub(crate) app: Option<String>,
     hwnd: u64,
     pid: u32,
     created: u64,
@@ -134,9 +137,14 @@ fn values<T,const N:usize>(v: &Value, parse: impl Fn(&Value) -> Option<T>) -> Op
 impl Submission {
     pub(crate) fn parse(args: &Map<String,Value>) -> Option<Self> {
         let id = action_id(args)?.to_owned();
+        let app=match args.get("app") {
+            Some(value)=>Some(value.as_str().filter(|name|crate::screen_capture::valid_package_family(name))?.to_owned()),
+            None=>None,
+        };
         let text = args.get("text");
         let operation = match (args.get("operation")?.as_str()?,text) {
             ("click",None) => Operation::Click,
+            ("focus_only",None) => Operation::FocusOnly,
             ("scroll_up",None) => Operation::Scroll(Direction::Up),
             ("scroll_down",None) => Operation::Scroll(Direction::Down),
             ("set_text",Some(value)) => Operation::SetText(value.as_str()?.to_owned()),
@@ -159,7 +167,7 @@ impl Submission {
         if raw.len()!=684 { return None; }
         let bytes: [u8;512] = STANDARD.decode(raw).ok()?.try_into().ok()?;
         let tiles = std::array::from_fn(|i| bytes[8*i..8*i+8].try_into().expect("fixed tile slice"));
-        Some(Self {id,operation,hwnd,pid,dpi,picture,point,created:w.get("created")?.as_u64()?,
+        Some(Self {id,operation,app,hwnd,pid,dpi,picture,point,created:w.get("created")?.as_u64()?,
             rect,client,
             patch:Patch {origin:values(p.get("origin")?,u32_value)?,tiles}})
     }
@@ -190,6 +198,14 @@ pub(crate) fn pending(id: &str) -> Value { json!({"status":"PENDING","action_id"
 pub(crate) fn final_reply(id: &str, status: &'static str) -> Value {
     json!({"status":status,"action_id":id,"required_action":if status=="SENT" {"TAKE_NEW_PICTURE"} else {"REPORT_AND_WAIT"},"auto_retry":false})
 }
+/// Terminal guidance for a field operation stopped by a redraw after activation.
+pub const TAKE_NEW_FOREGROUND_PICTURE: &str = "TAKE_NEW_FOREGROUND_PICTURE";
+
+pub(crate) fn foreground_picture_needed(id: &str) -> Value {
+    json!({"status":"NOT_STARTED","action_id":id,"reason":"TARGET_CHANGED",
+        "required_action":TAKE_NEW_FOREGROUND_PICTURE,"auto_retry":false})
+}
+
 pub(crate) fn not_started(id: &str, reason: &'static str) -> Value {
     json!({"status":"NOT_STARTED","action_id":id,"reason":reason,
         "required_action":next_for_reason(reason).expect("fixed reason"),"auto_retry":false})

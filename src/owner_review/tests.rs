@@ -78,7 +78,7 @@ impl Fixture {
         let watch = SessionWatch::ready_for_test(7);
         let (jobs, probe) = review_test_manager(fail_at, retire_on_assign.then(|| watch.clone()));
         let review = OwnerReview {
-            pending: Arc::new(PendingReviews::default()), jobs: Mutex::new(jobs), watch, language: Language::Ja,
+            pending: Arc::new(PendingReviews::default()), jobs: Mutex::new(jobs), command_receipts: None, watch, language: Language::Ja,
             dialog: Arc::new(FakeDialog { calls: calls.clone(), panicked: panicked.clone(), answer: |_: DialogInput<'_>, guard: &mut (dyn FnMut() -> bool + Send)| {
                 assert!(guard());
                 Ok(DialogDecision::Approve)
@@ -233,6 +233,8 @@ fn deny_close_and_timer_have_distinct_confirmed_retirement() {
         (DialogDecision::Expired, "TIMED_OUT", ReviewReason::Expired, ApprovalState::Expired),
     ] {
         let mut fixture = Fixture::new();
+        let (ingress, receipts) = crate::command_receipts::live::Ingress::for_test();
+        fixture.review.set_command_receipts(ingress);
         let pending = fixture.prepare(command(1, &[], 30.0, 2048));
         *fixture.clock.lock().unwrap() += Duration::from_secs(50);
         let store = fixture.review.pending.clone();
@@ -255,6 +257,14 @@ fn deny_close_and_timer_have_distinct_confirmed_retirement() {
         let duplicate = fixture.prepare(command(1, &[], 30.0, 2048));
         assert_eq!(duplicate.pending_id(), pending.pending_id());
         assert_unavailable(&fixture.review.review_once(duplicate.pending_id()));
+        let expected_receipt = match decision {
+            DialogDecision::Deny => crate::command_receipts::Outcome::Denied,
+            DialogDecision::Closed => crate::command_receipts::Outcome::ReviewClosed,
+            DialogDecision::Expired => crate::command_receipts::Outcome::ReviewExpired,
+            _ => unreachable!(),
+        };
+        assert_eq!(receipts.try_recv().unwrap().outcome(), expected_receipt);
+        assert!(receipts.try_recv().is_err());
         assert_eq!(fixture.calls(), 1);
         assert_eq!(fixture.probe.spawn_count(), 0);
     }
@@ -268,6 +278,8 @@ fn paused_command_expiry_requires_the_adjusted_boundary_and_never_accepts_late_a
         (DialogDecision::Approve, 80, false),
     ] {
         let mut fixture = Fixture::new();
+        let (ingress, receipts) = crate::command_receipts::live::Ingress::for_test();
+        fixture.review.set_command_receipts(ingress);
         let pending = fixture.prepare(command(1, &[], 30.0, 2048));
         let now = fixture.now;
         let caller_clock = Arc::clone(&fixture.clock);
@@ -283,9 +295,11 @@ fn paused_command_expiry_requires_the_adjusted_boundary_and_never_accepts_late_a
         if expired {
             assert_outcome(&outcome, "TIMED_OUT", None, ReviewStage::FirstGui,
                 ReviewReason::Expired, ApprovalState::Expired, LaunchState::NotStarted);
+            assert_eq!(receipts.try_recv().unwrap().outcome(), crate::command_receipts::Outcome::ReviewExpired);
         } else {
             assert_unavailable(&outcome);
         }
+        assert!(receipts.try_recv().is_err());
         assert_eq!(fixture.probe.spawn_count(), 0);
     }
 }
@@ -595,7 +609,7 @@ fn a_queued_review_retires_if_session_changes_before_the_worker_executes() {
     fixture.review.watch.event_for_test(7, 7); // WTS_SESSION_LOCK
     fixture.review.watch.event_for_test(7, 8); // WTS_SESSION_UNLOCK
     assert!(fixture.review.offer_binding().is_some());
-    assert_unavailable(&fixture.review.review_bound(pending.pending_id(), offered));
+    assert_unavailable(&fixture.review.review_bound(pending.pending_id(),offered,Default::default()));
     assert!(fixture.review.pending.pending_at(fixture.now).unwrap().is_empty());
     assert_eq!(fixture.calls(), 0);
     assert_eq!(fixture.probe.spawn_count(), 0);
@@ -798,10 +812,19 @@ fn approved_launch_type_is_confined_to_the_review_runner_and_b4_tests() {
             continue;
         }
         let code = fs::read_to_string(&file).expect("Rust source file");
-        for line in code.lines().filter(|line| line.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
-            .any(|token| token == "ApprovedLaunch"))
+        let lines: Vec<_> = code.lines().collect();
+        for (index, line) in lines.iter().enumerate().filter(|(_, line)| line
+            .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_').any(|token| token == "ApprovedLaunch"))
         {
-            assert!(relative == Path::new("broker_runner.rs") && permitted_runner_lines.contains(&line.trim()),
+            let line = line.trim();
+            // These existing helpers only forward an already-approved token.
+            // The crate-visible synthetic entry must stay cfg(test)-only.
+            let private_forwarder = line == "fn start_inner(&mut self,approved:ApprovedLaunch,";
+            let test_forwarder = line == concat!("pub(crate) fn start_synthetic(&mut self,approved:ApprovedLaunch,",
+                "origin:crate::command_receipts::synthetic::Origin) -> StartOutcome {")
+                && index.checked_sub(1).and_then(|i| lines.get(i)).is_some_and(|previous| previous.trim() == "#[cfg(test)]");
+            assert!(relative == Path::new("broker_runner.rs")
+                && (permitted_runner_lines.contains(&line) || private_forwarder || test_forwarder),
                 "approval authority escaped the review module in {}", relative.display());
         }
     }

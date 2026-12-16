@@ -138,6 +138,7 @@ If the folders and app it shows are right, start it, read what it shows again, a
 - The Broker comes from the same folder you built. The tunnel opens only after the Broker and the target app match.
 - Screenshots of the app are then taken without asking each time. Hide anything secret in that window first.
 - Each command and each screen action is reviewed **one at a time** in the review window. Some apps save as soon as text is entered.
+- It prints `[INFO] Command receipts are saved for this run (request_id and final status only).` See [After a stop or restart](#after-a-stop-or-restart).
 
 To stop, press **Ctrl+C once** in that window. `[STOPPED]` appears only when both the Broker and the tunnel have stopped. If you see `[HOLD]`, check which processes are left and the state of the original request, and do not resend an action whose result is unknown.
 
@@ -191,7 +192,19 @@ In `status`, `remote_ready: false` means it has not been accepted for production
 
 Once the app exists in ChatGPT, dots can use it too, through the same app and the same tunnel. With the unified launch running, you can ask dots to look at your app and, for example, open its settings and search there. dots sees the screenshot and asks for each click or text entry; the review window appears on your PC as usual.
 
-On the author's PC, dots searched in an app's settings (click and text entry). Talking through that app's chat box did not work, because the text in that box keeps changing and the request stops. Boxes whose text changes on their own are not supported.
+On the author's PC, dots searched in an app's settings (click and text entry) and looked up `request_status`. Talking through that app's chat box did not work, because the text in that box keeps changing and the request stops. Boxes whose text changes on their own are not supported.
+
+## After a stop or restart
+
+With the unified launch, each command keeps a small receipt: its request ID, final result and time, nothing else (no command, output, path or exit code). Receipts are kept for 7 days, up to 256. Commands that you type into interactively are not saved.
+
+After you stop and start the unified launch again, ask ChatGPT or dots for `request_status` with the original request ID:
+
+- `"status": "RECORDED"` with `recorded_outcome` (for example `COMPLETED`, `CANCELLED`, `DENIED`) and `source: RECEIPT` tells you what happened.
+- `UNKNOWN` with `receipt: NOT_FOUND` means there is no receipt. It is **not** proof that nothing ran.
+- A receipt never re-runs the command and never allows a retry. `origin_verified: false` means it does not check which client sent the request.
+
+Verified on the author's PC (December 2026): a completed command and a command stopped by Ctrl+C while running both showed the right result after a restart. The smaller launchers do not keep receipts.
 
 ## Troubleshooting
 

@@ -143,6 +143,7 @@ pub(crate) enum OwnerSetting {
     TunnelRoots,
     TunnelCommandRoots,
     TunnelScreenApp,
+    TunnelScreenApps,
     TunnelClient,
 }
 
@@ -159,6 +160,7 @@ impl OwnerSetting {
             Self::TunnelRoots => ("tunnel-rust-roots.txt", 16384),
             Self::TunnelCommandRoots => ("tunnel-rust-command-roots.txt", 16384),
             Self::TunnelScreenApp => ("tunnel-rust-screen-app.txt", 1024),
+            Self::TunnelScreenApps => ("tunnel-rust-screen-apps.txt", 1024),
             Self::TunnelClient => ("tunnel-rust-client.txt", 1024),
         }
     }

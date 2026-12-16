@@ -4,7 +4,7 @@ use crate::{
     broker_server::ReviewBinding,
     broker_wire::{InvalidCall, window_action as wire},
     owner_review::{DialogSlot, FileApproval, FileReview, OwnerReview, WindowActionProposal, write_diagnostic},
-    window_action::{self, Delivery, Inspection, Operation, Reason, StopNote, StopProgress, Target},
+    window_action::{self, Delivery, Inspection, Operation, Preview, Reason, ReviewEvidence, StopNote, StopProgress, Target},
 };
 use serde_json::{Map, Value};
 use std::{
@@ -15,13 +15,14 @@ use std::{
     thread::{self,JoinHandle},
     time::{Duration,Instant},
 };
-use windows_sys::Win32::{Foundation::WAIT_TIMEOUT, System::Threading::WaitForSingleObject};
+use windows_sys::Win32::{Foundation::WAIT_TIMEOUT, System::Threading::{GetProcessId, WaitForSingleObject}};
 
 const RECORDS: usize = 1024;
 const WORK: Duration = Duration::from_secs(10);
 const REVIEW: Duration = Duration::from_secs(45);
 const LATE: Duration = Duration::from_secs(5);
 const STOP_WAIT: Duration = Duration::from_secs(15);
+const RECHECK_LIFETIME: Duration = Duration::from_secs(120);
 
 pub(super) struct Host(HostHandle);
 enum HostHandle {
@@ -31,6 +32,21 @@ enum HostHandle {
 }
 impl Host {
     pub(super) fn new(handle: OwnedHandle) -> Self { Self(HostHandle::Native(handle)) }
+    fn same_live(&self,other:&Self) -> bool {
+        if !self.alive() || !other.alive() {return false;}
+        match (&self.0,&other.0) {
+            // Both original and new process handles are still live.
+            (HostHandle::Native(a),HostHandle::Native(b)) => {
+                let pid=unsafe {GetProcessId(a.as_raw_handle())};
+                pid!=0 && pid==unsafe {GetProcessId(b.as_raw_handle())}
+            }
+            #[cfg(test)]
+            (HostHandle::Fake(a),HostHandle::Fake(b))=>Arc::ptr_eq(a,b),
+            #[cfg(test)]
+            _=>false,
+        }
+    }
+
     pub(super) fn alive(&self) -> bool {
         match &self.0 {
             // Only timeout proves a still-live process. Errors are not live.
@@ -72,10 +88,18 @@ impl Record {
         self.delivery_progress=None;
         let reply = self.final_reply.insert(reply);
         // Log only the winning terminal outcome, not a late worker.
-        if reply["status"].as_str()==Some("NOT_STARTED") {
-            if let Some(reason) = reply["reason"].as_str() {
-                driver.diagnostic(stop.line(reason,id,elapsed));
+        if let Some(status) = reply["status"].as_str() {
+            driver.terminal(id,status,reply["reason"].as_str(),stop.site,stop.log_metrics(elapsed));
+        }
+        match reply["status"].as_str() {
+            Some("NOT_STARTED") => {
+                if let Some(reason) = reply["reason"].as_str() {
+                    driver.diagnostic(stop.line(reason,id,elapsed));
+                }
             }
+            Some("OUTCOME_UNKNOWN") if self.phase==Phase::Issued && stop.site.starts_with("deliver_") =>
+                driver.diagnostic(stop.line("OUTCOME_UNKNOWN",id,elapsed)),
+            _ => {}
         }
     }
 }
@@ -85,6 +109,14 @@ struct State {
     records: HashMap<String,Record>,
     worker: Option<JoinHandle<()>>,
     stopping: bool,
+    recheck: Option<Recheck>,
+}
+
+struct Recheck {
+    evidence: ReviewEvidence,
+    host: Arc<Host>,
+    binding: ReviewBinding,
+    until: Instant,
 }
 
 // Only Rust's unit tests supply another driver. Production always constructs Native.
@@ -92,23 +124,34 @@ trait Driver: Send + Sync + 'static {
     type Inspected;
     fn now(&self) -> Instant { Instant::now() }
     fn diagnostic(&self,line:impl std::fmt::Display) { write_diagnostic(line); }
+    fn terminal(&self,_:&str,_:&str,_:Option<&str>,_:&'static str,_:crate::window_action_log::DebugTiming) {}
     fn inspect(&self, app:&str, target:&Target, op:Operation,end:Instant,stop:&mut StopNote) -> Result<Self::Inspected,Reason>;
+    fn review_evidence(&self,_:&Self::Inspected)->Option<ReviewEvidence> {None}
     fn review(&self, review:&OwnerReview, slot:Arc<DialogSlot>, binding:ReviewBinding,
-        app:&str, item:&Self::Inspected, end:Instant, active:impl Fn()->bool+Send+Sync+'static)
+        app:&str, item:&Self::Inspected, before:Option<&Preview>, end:Instant, active:impl Fn()->bool+Send+Sync+'static)
         -> Result<FileReview,()>;
     fn deliver(&self, item:Self::Inspected, end:Instant, issue:impl FnOnce()->bool,stop:&mut StopNote)->Delivery;
 }
 
-struct Native;
+struct Native { log:Option<crate::window_action_log::Sink> }
 impl Driver for Native {
     type Inspected=Inspection<OwnedHandle>;
+    fn terminal(&self,id:&str,status:&str,reason:Option<&str>,site:&'static str,
+        timing:crate::window_action_log::DebugTiming,
+    ) {
+        if let Some(log) = &self.log { log.terminal(id,status,reason,site,timing); }
+    }
     fn inspect(&self,app:&str,target:&Target,op:Operation,end:Instant,stop:&mut StopNote)->Result<Self::Inspected,Reason> {
         window_action::inspect_target(app,target,op,end,stop)
     }
+    fn review_evidence(&self,item:&Self::Inspected)->Option<ReviewEvidence> {item.review_evidence()}
     fn review(&self, review:&OwnerReview, slot:Arc<DialogSlot>, binding:ReviewBinding,
-        app:&str, item:&Self::Inspected, end:Instant, active:impl Fn()->bool+Send+Sync+'static)
+        app:&str, item:&Self::Inspected, before:Option<&Preview>, end:Instant, active:impl Fn()->bool+Send+Sync+'static)
         -> Result<FileReview,()> {
-        let proposal=WindowActionProposal::new(app,item.operation(),item.preview()).ok_or(())?;
+        let proposal=match before {
+            Some(previous)=>WindowActionProposal::comparison(app,item.operation(),previous,item.preview()),
+            None=>WindowActionProposal::new(app,item.operation(),item.preview()),
+        }.ok_or(())?;
         review.review_window_action(slot,proposal,binding,end,active).map_err(|_|())
     }
     fn deliver(&self,item:Self::Inspected,end:Instant,issue:impl FnOnce()->bool,stop:&mut StopNote)->Delivery {
@@ -118,8 +161,10 @@ impl Driver for Native {
 
 pub(super) struct Pilot(Arc<Actions<Native>>);
 impl Pilot {
-    pub(super) fn new(app:String,owner:OwnerEvidence,review:Arc<OwnerReview>)->Self {
-        Self(Arc::new(Actions {app,owner,review, state:Mutex::default(),wake:Condvar::new(),driver:Native}))
+    pub(super) fn new(app:String,owner:OwnerEvidence,review:Arc<OwnerReview>,
+        log:Option<crate::window_action_log::Sink>,
+    )->Self {
+        Self(Arc::new(Actions {app,owner,review, state:Mutex::default(),wake:Condvar::new(),driver:Native{log}}))
     }
     pub(super) fn request(&self,args:&Map<String,Value>,host:Option<Host>)->Result<Value,()> {
         self.0.request(args,host)
@@ -138,10 +183,34 @@ struct Actions<D> {
     driver:D,
 }
 
+fn bind_app<'a>(shared:&'a str, picture:Option<&str>) -> Option<&'a str> {
+    let apps=crate::tunnel_launch::unified_screen_apps(shared)?;
+    match picture {
+        Some(app)=>apps.into_iter().find(|candidate| *candidate==app),
+        None if apps.len()==1=>apps.first().copied(),
+        None=>None,
+    }
+}
+
+#[test]
+fn window_action_requires_the_picture_app_when_more_than_one_is_shared() {
+    let a="Synthetic.App_0123456789abc";
+    let b="Synthetic.Editor_0123456789abc";
+    let shared=format!("{a}+{b}");
+    assert_eq!(bind_app(a,None),Some(a));
+    assert_eq!(bind_app(&shared,None),None);
+    assert_eq!(bind_app(&shared,Some(b)),Some(b));
+    assert_eq!(bind_app(&shared,Some("Synthetic.Other_0123456789abc")),None);
+    assert_eq!(bind_app(a,Some(b)),None);
+}
+
 impl<D:Driver> Actions<D> {
     fn request(self:&Arc<Self>,args:&Map<String,Value>,host:Option<Host>)->Result<Value,()> {
         let Some(sub)=wire::Submission::parse(args) else { return Ok(wire::refused(wire::action_id(args),"InvalidArguments")); };
         let id=sub.id.clone();
+        let Some(app)=bind_app(&self.app,sub.app.as_deref()).map(str::to_owned) else {
+            return Ok(wire::refused(Some(&id),"InvalidArguments"));
+        };
         let hash=match wire::digest(args) {
             Ok(hash)=>hash,
             Err(InvalidCall::InvalidFrame|InvalidCall::InvalidIdentifier)=>return Ok(wire::refused(Some(&id),"InvalidArguments")),
@@ -161,7 +230,14 @@ impl<D:Driver> Actions<D> {
         if state.worker.as_ref().is_some_and(|w|!w.is_finished()) {return Ok(wire::refused(Some(&id),"Busy"));}
         let Ok(slot)=self.review.reserve_dialog().map(Arc::new) else {return Ok(wire::refused(Some(&id),"Busy"));};
         let binding=self.review.offer_binding();
-        let end=self.driver.now()+WORK;
+        let now=self.driver.now();
+        // One candidate only, spent by the next admitted request.
+        let recheck=state.recheck.take().filter(|previous| {
+            now<previous.until && previous.host.same_live(&host) &&
+                self.review.window_action_binding_current(&previous.binding) &&
+                previous.evidence.for_request(&app,&sub.operation)
+        });
+        let end=now+WORK;
         state.records.insert(id.clone(),Record {digest:hash,phase:Phase::Inspect,deadline:end,
             final_reply:None,delivery_progress:None});
         let sv=Arc::clone(self);
@@ -170,13 +246,14 @@ impl<D:Driver> Actions<D> {
             // Keep the original slot until return, including on error or panic.
             let mut stop=StopNote::at("inspect");
             let mut delivery_start=None;
-            let reply=catch_unwind(AssertUnwindSafe(||sv.run(sub,&host,&slot,binding,end,&mut stop,&mut delivery_start)))
+            let mut eligible_recheck=None;
+            let reply=catch_unwind(AssertUnwindSafe(||sv.run(sub,&app,&host,&slot,binding,end,&mut stop,&mut delivery_start,recheck,&mut eligible_recheck)))
                 .unwrap_or_else(|_| {
                     // Keep recorded counters but never use panic payloads as diagnostic text.
                     stop.worker_panicked();
                     sv.panic_reply(&action)
                 });
-            sv.finish(&action,reply,&stop,delivery_start);
+            sv.finish(&action,reply,&stop,delivery_start,eligible_recheck);
             drop(slot);
             sv.wake.notify_all();
         });
@@ -198,8 +275,9 @@ impl<D:Driver> Actions<D> {
         let mut state=self.state.lock().map_err(|_|())?;
         loop {
             let stopping=state.stopping;
-            let Some(r)=state.records.get_mut(id) else {return Ok(wire::final_reply(id,"UNKNOWN"));};
             let now=self.driver.now();
+            if state.recheck.as_ref().is_some_and(|recheck| now>=recheck.until) {state.recheck=None;}
+            let Some(r)=state.records.get_mut(id) else {return Ok(wire::final_reply(id,"UNKNOWN"));};
             r.expire(id,now,&self.driver);
             let real_left=until.saturating_duration_since(Instant::now());
             if r.final_reply.is_some() || stopping || real_left.is_zero() {
@@ -212,7 +290,7 @@ impl<D:Driver> Actions<D> {
     }
 
     fn retire(&self) {
-        if let Ok(mut s)=self.state.lock() {s.stopping=true;}
+        if let Ok(mut s)=self.state.lock() {s.stopping=true;s.recheck=None;}
         self.wake.notify_all();
     }
 
@@ -230,14 +308,18 @@ impl<D:Driver> Actions<D> {
         Ok(())
     }
 
-    fn finish(&self,id:&str,v:Value,stop:&StopNote,delivery_start:Option<Instant>) {
+    fn finish(&self,id:&str,v:Value,stop:&StopNote,delivery_start:Option<Instant>,recheck:Option<Recheck>) {
         if let Ok(mut s)=self.state.lock() {
+            let mut keep=false;
             if let Some(r)=s.records.get_mut(id) {
                 let now=self.driver.now();
                 r.expire(id,now,&self.driver);
+                keep=r.final_reply.is_none() && r.phase==Phase::BeforeIssue
+                    && v["status"]=="NOT_STARTED" && v["reason"]=="TARGET_CHANGED";
                 let elapsed=delivery_start.map_or(Duration::ZERO,|start|now.saturating_duration_since(start));
                 r.finish(id,v,stop,elapsed,&self.driver);
             }
+            if keep && !s.stopping {s.recheck=recheck;}
         }
         self.wake.notify_all();
     }
@@ -278,8 +360,10 @@ impl<D:Driver> Actions<D> {
         true
     }
 
-    fn run(self:&Arc<Self>,sub:wire::Submission,host:&Arc<Host>,slot:&Arc<DialogSlot>,
-        binding:Option<ReviewBinding>,end:Instant,stop:&mut StopNote,delivery_start:&mut Option<Instant>)->Value {
+    fn run(self:&Arc<Self>,sub:wire::Submission,app:&str,host:&Arc<Host>,slot:&Arc<DialogSlot>,
+        binding:Option<ReviewBinding>,end:Instant,stop:&mut StopNote,delivery_start:&mut Option<Instant>,
+        recheck:Option<Recheck>, eligible_recheck:&mut Option<Recheck>,
+    )->Value {
         let id=sub.id.clone();
         let not=|reason|wire::not_started(&id,reason);
         stop.site="review_binding";
@@ -288,13 +372,23 @@ impl<D:Driver> Actions<D> {
         stop.site="submission_target";
         let (t,op)=match sub.into_target(self.owner.clone()) {Ok(p)=>p,Err(e)=>return not(e.code())};
         stop.site="inspect";
-        let inspected=match self.driver.inspect(&self.app,&t,op,end,stop) {Ok(p)=>p,Err(e)=>return not(e.code())};
+        let text_field=matches!(op,Operation::FocusOnly | Operation::SetText(_));
+        let inspected=match self.driver.inspect(app,&t,op,end,stop) {Ok(p)=>p,Err(e)=>return not(e.code())};
+        let evidence=self.driver.review_evidence(&inspected);
+        if let Some(old)=recheck.as_ref() {
+            stop.site="inspect_recheck_same_field";
+            if !evidence.as_ref().is_some_and(|new|old.evidence.same_target(new)) {
+                return not("TARGET_CHANGED");
+            }
+        }
+        let before=recheck.as_ref().map(|old|&old.evidence.preview);
+        let original_binding=binding.clone();
         *stop=StopNote::at("review_transition");
         let review_end=self.driver.now()+REVIEW;
         if !self.transition(&id,Phase::Inspect,Phase::Review,review_end,None) {return not("STOPPED");}
         let active={let sv=Arc::clone(self);let host=Arc::clone(host);let id=id.clone(); move||sv.active(&id,&host)};
         stop.site="review";
-        let approved=match self.driver.review(&self.review,Arc::clone(slot),binding,&self.app,&inspected,review_end,active) {
+        let approved=match self.driver.review(&self.review,Arc::clone(slot),binding,app,&inspected,before,review_end,active) {
             Ok(FileReview::Approved(a)) if self.driver.now()<review_end => a,
             Ok(FileReview::Approved(_)|FileReview::Expired) => return wire::timed_out(&id,"EXPIRED"),
             Ok(FileReview::Closed) => return wire::timed_out(&id,"CLOSED"),
@@ -314,7 +408,19 @@ impl<D:Driver> Actions<D> {
             Delivery::NotStarted(reason)=> {
                 // A driver that got past issue must never claim known non-delivery.
                 let committed=self.state.lock().ok().is_none_or(|s|s.records.get(&id).is_none_or(|r|r.phase==Phase::Issued));
-                if committed {wire::final_reply(&id,"OUTCOME_UNKNOWN")} else {not(reason.code())}
+                if committed {
+                    wire::final_reply(&id,"OUTCOME_UNKNOWN")
+                } else {
+                    if reason==Reason::TargetChanged && stop.is_delivery_patch_change() && recheck.is_none() {
+                        if let Some(evidence)=evidence {
+                            *eligible_recheck=Some(Recheck{evidence,host:Arc::clone(host),binding:original_binding,
+                                until:self.driver.now()+RECHECK_LIFETIME});
+                        }
+                    }
+                    if text_field && reason==Reason::TargetChanged && stop.site=="deliver_patch_after_raise" {
+                        wire::foreground_picture_needed(&id)
+                    } else { not(reason.code()) }
+                }
             }
         }
     }

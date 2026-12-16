@@ -20,6 +20,10 @@ struct Script {
     extra_dialog: Mutex<Option<Arc<DialogSlot>>>,
     keep_dialog:bool,
     diagnostics: Mutex<Vec<String>>,
+    send_failure_site: Mutex<Option<&'static str>>,
+    pre_issue_target_change_site: Mutex<Option<&'static str>>,
+    proof_id: AtomicU64,
+    paired_reviews: AtomicU64,
 }
 impl Script {
     fn step(&self, stage:Stage) {
@@ -63,18 +67,37 @@ impl Driver for Fake {
         }
         Ok(op)
     }
+    fn review_evidence(&self,op:&Operation)->Option<ReviewEvidence> {
+        let id=self.0.proof_id.load(Ordering::SeqCst);
+        if id==0 {None} else {ReviewEvidence::synthetic(op,id as i32)}
+    }
     fn review(&self,rev:&OwnerReview,slot:Arc<DialogSlot>,b:ReviewBinding,app:&str,p:&Operation,
-        end:Instant,active:impl Fn()->bool+Send+Sync+'static)->Result<FileReview,()> {
+        before:Option<&Preview>,end:Instant,active:impl Fn()->bool+Send+Sync+'static)->Result<FileReview,()> {
         if self.0.keep_dialog {self.0.extra_dialog.lock().unwrap().replace(Arc::clone(&slot));}
-        let proposal=WindowActionProposal::new(app,p,&Preview{rgb:vec![0;3],width:1,height:1,point:[0,0]}).unwrap();
+        let after=Preview{rgb:vec![0;3],width:1,height:1,point:[0,0]};
+        let proposal=match before {
+            Some(old)=>{
+                self.0.paired_reviews.fetch_add(1,Ordering::SeqCst);
+                WindowActionProposal::comparison(app,p,old,&after)
+            }
+            None=>WindowActionProposal::new(app,p,&after),
+        }.unwrap();
         rev.review_window_action(slot,proposal,b,end,active).map_err(|_|())
     }
-    fn deliver(&self,_:Operation,_:Instant,issue:impl FnOnce()->bool,_:&mut StopNote)->Delivery {
+    fn deliver(&self,_:Operation,_:Instant,issue:impl FnOnce()->bool,stop:&mut StopNote)->Delivery {
         self.0.step(Stage::Deliver);
         if self.0.answer_at==44_900 {self.0.advance(46_000);}
+        if let Some(site)=*self.0.pre_issue_target_change_site.lock().unwrap() {
+            stop.site=site;
+            if self.0.proof_id.load(Ordering::SeqCst)>0 {stop.synthetic_patch_change();}
+            return Delivery::NotStarted(Reason::TargetChanged);
+        }
         if !issue(){return Delivery::NotStarted(Reason::Stopped);}
         self.0.step(Stage::Issued);
-        if self.0.fail_send {Delivery::Unknown} else {Delivery::Sent}
+        if self.0.fail_send {
+            if let Some(site)=*self.0.send_failure_site.lock().unwrap() {stop.site=site;}
+            Delivery::Unknown
+        } else {Delivery::Sent}
     }
 }
 
@@ -90,7 +113,8 @@ impl Fixture {
         let (event,events)=mpsc::channel();
         let script=Arc::new(Script {clock:Instant::now(),elapsed:AtomicU64::new(0),answer_at,hold,
             release:Mutex::new(false),cv:Condvar::new(),event,answer,fail_inspect,fail_send,
-            extra_dialog:Mutex::new(None),keep_dialog,diagnostics:Mutex::default()});
+            extra_dialog:Mutex::new(None),keep_dialog,diagnostics:Mutex::default(),send_failure_site:Mutex::default(),pre_issue_target_change_site:Mutex::default(),
+            proof_id:AtomicU64::new(0),paired_reviews:AtomicU64::new(0)});
         let watch=SessionWatch::ready_for_test(7);
         let (jobs,_)=review_test_manager(None,None);
         let clock=Arc::clone(&script);
@@ -241,6 +265,87 @@ fn window_action_failed_inspect_invalid_text_and_unknown_transport_effect() {
     assert_eq!(f.offer(ID),wire::pending(ID));assert_eq!(f.ready(),wire::final_reply(ID,"OUTCOME_UNKNOWN"));
     assert_eq!(f.events.try_iter().collect::<Vec<_>>(),[Stage::Inspect,Stage::Review,Stage::Deliver,Stage::Issued]);
     assert!(f.script.diagnostics.lock().unwrap().is_empty());
+}
+
+#[test]
+fn window_action_foreground_mismatch_closes_only_text_field_requests_without_issue() {
+    for (operation,site,special) in [("focus_only","deliver_patch_after_raise",true),
+        ("set_text","deliver_patch_after_raise",true),("click","deliver_patch_after_raise",false),
+        ("focus_only","deliver_patch_no_raise",false),("focus_only","deliver_state_after_draw",false)] {
+        let f=Fixture::new(None,DialogDecision::Approve,0,false,false,false);
+        *f.script.pre_issue_target_change_site.lock().unwrap()=Some(site);
+        let mut args=wire::tests::args(ID);
+        args["operation"]=serde_json::json!(operation);
+        if operation=="set_text" { args["text"]=serde_json::json!("synthetic"); }
+        let offer=||f.p.request(args.as_object().unwrap(),
+            Some(Host(HostHandle::Fake(Arc::clone(&f.host))))).unwrap();
+        assert_eq!(offer(),wire::pending(ID));
+        let expected=if special {wire::foreground_picture_needed(ID)}
+            else {wire::not_started(ID,"TARGET_CHANGED")};
+        assert_eq!(f.ready(),expected);
+        assert_eq!(offer(),expected);
+        assert_eq!(f.events.try_iter().collect::<Vec<_>>(),[Stage::Inspect,Stage::Review,Stage::Deliver]);
+    }
+}
+
+#[test]
+fn window_action_paired_review_is_new_once_and_still_stops_on_a_second_pixel_change() {
+    for (same_field,changed_again) in [(true,false),(true,true),(false,false)] {
+        let f=Fixture::new(None,DialogDecision::Approve,0,false,false,false);
+        f.script.proof_id.store(44,Ordering::SeqCst);
+        *f.script.pre_issue_target_change_site.lock().unwrap()=Some("deliver_patch_no_raise");
+        let offer=|id|{
+            let mut args=wire::tests::args(id);
+            args["operation"]=serde_json::json!("set_text");
+            args["text"]=serde_json::json!("synthetic");
+            f.p.request(args.as_object().unwrap(),Some(Host(HostHandle::Fake(Arc::clone(&f.host))))).unwrap()
+        };
+        assert_eq!(offer(ID),wire::pending(ID));
+        let first=wire::not_started(ID,"TARGET_CHANGED");
+        assert_eq!(f.ready(),first);
+        // Replays only return the finished receipt, never another dialog.
+        assert_eq!(offer(ID),first);
+        assert_eq!(f.events.try_iter().collect::<Vec<_>>(),[Stage::Inspect,Stage::Review,Stage::Deliver]);
+        assert!(f.p.state.lock().unwrap().recheck.is_some());
+        let until=Instant::now()+Duration::from_secs(2);
+        while f.p.state.lock().unwrap().worker.as_ref().is_some_and(|w| !w.is_finished()) {
+            assert!(Instant::now()<until);
+            thread::yield_now();
+        }
+        if !same_field {f.script.proof_id.store(45,Ordering::SeqCst);}
+        if !changed_again {*f.script.pre_issue_target_change_site.lock().unwrap()=None;}
+        assert_eq!(offer(OTHER),wire::pending(OTHER));
+        let reply=f.p.status(OTHER,Duration::from_secs(5)).unwrap();
+        if same_field && !changed_again {
+            assert_eq!(reply["status"],"SENT");
+            assert_eq!(f.events.try_iter().collect::<Vec<_>>(),[Stage::Inspect,Stage::Review,Stage::Deliver,Stage::Issued]);
+        } else if same_field {
+            assert_eq!(reply,wire::not_started(OTHER,"TARGET_CHANGED"));
+            assert_eq!(f.events.try_iter().collect::<Vec<_>>(),[Stage::Inspect,Stage::Review,Stage::Deliver]);
+        } else {
+            assert_eq!(reply,wire::not_started(OTHER,"TARGET_CHANGED"));
+            assert_eq!(f.events.try_iter().collect::<Vec<_>>(),[Stage::Inspect]);
+        }
+        assert_eq!(f.script.paired_reviews.load(Ordering::SeqCst),u64::from(same_field));
+        assert!(f.p.state.lock().unwrap().recheck.is_none());
+    }
+}
+
+#[test]
+fn window_action_terminal_char_failure_records_one_diagnostic() {
+    let f=Fixture::new(None,DialogDecision::Approve,0,false,true,false);
+    *f.script.send_failure_site.lock().unwrap()=Some("deliver_char_post");
+    let mut args=wire::tests::args(ID);
+    args["operation"]=serde_json::json!("set_text");
+    args["text"]=serde_json::json!("private draft");
+    let offer=||f.p.request(args.as_object().unwrap(),
+        Some(Host(HostHandle::Fake(Arc::clone(&f.host))))).unwrap();
+    assert_eq!(offer(),wire::pending(ID));
+    let result=wire::final_reply(ID,"OUTCOME_UNKNOWN");
+    assert_eq!(f.ready(),result);
+    assert_eq!(offer(),result);
+    assert_eq!(&*f.script.diagnostics.lock().unwrap(),&[
+        "[DIAG] window_action stop=OUTCOME_UNKNOWN site=deliver_char_post raised=0 attempts=0 ms=0 action=aaaaaaaa"]);
 }
 
 #[test]

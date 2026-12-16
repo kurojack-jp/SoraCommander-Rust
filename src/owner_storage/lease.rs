@@ -53,6 +53,33 @@ impl OwnerLease {
         Ok(lease)
     }
 
+
+    /// Serializes the per-user receipt file across local and remote logons.
+    /// This does not replace the Broker lease. Take the Broker lease first.
+    pub(crate) fn acquire_command_receipts(owner: &OwnerEvidence) -> Result<Self, LeaseError> {
+        verify(owner)?;
+        let digest = hex_digest(&Sha256::digest(owner.sid.as_bytes()));
+        let lease = Self::create(&format!(r"Global\SoraCommanderRust.CommandReceipts.v1.{digest}"), &owner.sid)?;
+        if let Err(error) = verify(owner) {
+            lease.release()?;
+            return Err(error);
+        }
+        Ok(lease)
+    }
+
+    pub(crate) fn acquire_startup_log(owner: &OwnerEvidence) -> Result<Self, LeaseError> {
+        verify(owner)?;
+        // One log under the same user's profile across Windows sessions. Separate
+        // from the Broker lease and held only during one bounded record write.
+        let digest = hex_digest(&Sha256::digest(owner.sid.as_bytes()));
+        let lease = Self::create(&format!(r"Global\SoraCommanderRust.StartupLog.v1.{digest}"), &owner.sid)?;
+        if let Err(error) = verify(owner) {
+            lease.release()?;
+            return Err(error);
+        }
+        Ok(lease)
+    }
+
     #[cfg(test)]
     pub(crate) fn acquire_synthetic(name: &str) -> Result<Self, LeaseError> {
         let sid = super::directory::process_sid().map_err(|error| match error {

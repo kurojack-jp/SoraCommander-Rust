@@ -15,6 +15,7 @@ use crate::{
     broker_runner::{ConsoleError, JobManager, JournalDrain, list_unknown, resolve_unknown},
     broker_server::{BrokerServer, ServerError},
     broker_service::BrokerService,
+    command_receipts::live::Worker as ReceiptWorker,
     doctor::{Language, configured_language},
     launch_ledger::{LEDGER_NAME, LaunchLedger, LedgerError},
     owner_review::{OwnerReview, PendingReviews},
@@ -25,12 +26,23 @@ use crate::{
     windows_broker_pipe::broker_pipe_present,
 };
 
-pub(super) struct Native;
+pub(super) struct Native {
+    receipts_enabled: bool,
+    receipt_storage: Option<PathBuf>,
+}
+
+impl Native {
+    pub(super) fn new(receipts_enabled: bool) -> Self {
+        Self { receipts_enabled, receipt_storage: None }
+    }
+}
 
 pub(super) struct NativeServer {
     broker: BrokerServer,
     // Drop after the Broker stops serving, before startup releases the Owner lease.
     _journal: JournalDrain,
+    _window_log: Option<crate::window_action_log::Worker>,
+    receipts: Option<ReceiptWorker>,
 }
 
 impl Startup for Native {
@@ -76,6 +88,10 @@ impl Startup for Native {
         read_owner_setting(profile,OwnerSetting::TunnelScreenApp).ok().flatten()
     }
 
+    fn unified_screen_apps(&mut self, profile: &str) -> Option<String> {
+        crate::tunnel_launch::read_unified_screen_apps(profile).ok()
+    }
+
     fn roots(&mut self, checkout: &str, profile: &str) -> Result<Roots, &'static str> {
         let config = AllowedRootsConfig::read_startup(checkout, profile).map_err(|error| error.reason)?;
         let distinct = |paths: &[String]| {
@@ -92,7 +108,9 @@ impl Startup for Native {
     }
 
     fn storage(&mut self, parent: &Path) -> Result<PathBuf, StorageError> {
-        ensure_owner_storage(parent)
+        let storage = ensure_owner_storage(parent)?;
+        if self.receipts_enabled { self.receipt_storage = Some(storage.clone()); }
+        Ok(storage)
     }
 
     fn ledger(&mut self, storage: &Path) -> Result<LaunchLedger, LedgerError> {
@@ -130,6 +148,24 @@ impl Startup for Native {
         let mut pilot_enabled = false;
         let enabled = &mut pilot_enabled;
         let window_owner=owner.clone();
+        let (window_log_sink,window_log) = if window_app.is_some() {
+            let result = environment.local_app_data.as_deref().map(crate::owner_storage::owner_storage_path)
+                .and_then(|path| crate::window_action_log::Worker::start(path,environment.log_level).ok());
+            match result {
+                Some((sink,worker)) => (Some(sink),Some(worker)),
+                None => {
+                    crate::owner_review::write_diagnostic("[WARN] Window action file logging unavailable. Console diagnostics are still available.");
+                    (None,None)
+                }
+            }
+        } else { (None,None) };
+        let (receipts, ingress) = match self.receipt_storage.take() {
+            Some(storage) => {
+                let (worker, ingress) = ReceiptWorker::start(storage, owner.clone());
+                (Some(worker), Some(ingress))
+            }
+            None => (None, None),
+        };
         let broker = BrokerServer::start_named(owner, name, move |watch| {
             let pending = Arc::new(PendingReviews::default());
             #[cfg(test)]
@@ -142,6 +178,11 @@ impl Startup for Native {
             let review = OwnerReview::with_language(pending, jobs, watch, language);
             let review = review.map_err(|_| ServerError::ServiceUnavailable)?;
             let mut service = BrokerService::new(BrokerPolicy::new(roots.commands), review);
+            if let Some(ingress) = ingress {
+                if !service.set_command_receipts(ingress) {
+                    return Err(ServerError::ServiceUnavailable);
+                }
+            }
             if let Some(root) = environment.edit_pilot_executable.as_deref().and_then(edit_pilot_root) {
                 if let Some(root) = root.to_str() {
                     *enabled = service.enable_text_pilot(root, environment.create_pilot);
@@ -150,21 +191,43 @@ impl Startup for Native {
             if environment.source_review_pilot {
                 service.enable_source_review();
             }
-            if let Some(app)=window_app { service.enable_window_action(app,window_owner); }
+            if let Some(app)=window_app { service.enable_window_action(app,window_owner,window_log_sink); }
             if let Some(python) = interactive {
                 service.enable_interactive(python);
             }
             Ok(service)
         })?;
-        Ok((NativeServer { broker, _journal: drain }, pilot_enabled))
+        Ok((NativeServer { broker, _journal: drain, _window_log: window_log, receipts }, pilot_enabled))
     }
 
     fn shutdown(&mut self, mut server: NativeServer) -> Result<(), ServerError> {
-        server.broker.shutdown()
+        let result = server.broker.shutdown();
+        if let Some(receipts) = server.receipts.take() {
+            let unsaved = receipts.stop();
+            // Keep the launcher’s fixed private stdout transcript unchanged.
+            crate::owner_review::write_diagnostic(format_args!("[INFO] Command receipts not saved: {unsaved}."));
+        }
+        result
     }
 
     fn release(&mut self, lease: OwnerLease) -> Result<(), LeaseError> {
         lease.release()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn command_receipt_storage_requires_exact_opt_in_and_seal() {
+    use std::ffi::OsStr;
+    let mut env = Environment::default();
+    assert!(!Native::new(env.unified_receipts).receipts_enabled);
+    for (value, sealed, on) in [(None, true, false), (Some("1"), false, false),
+        (Some("1 "), true, false), (Some("0"), true, false), (Some("1"), true, true)]
+    {
+        env.configure_unified_receipts(value.map(OsStr::new), sealed);
+        let native = Native::new(env.unified_receipts);
+        assert_eq!(native.receipts_enabled, on);
+        assert!(native.receipt_storage.is_none());
     }
 }
 

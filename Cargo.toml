@@ -1,9 +1,18 @@
 [package]
 name = "sora-commander-rust"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "AGPL-3.0-only"
 publish = false
+
+[features]
+receipt-viewer-trial = []
+
+# No trial executable is built by a default build, even in debug mode.
+[[bin]]
+name = "sora-receipt-viewer-trial"
+path = "src/bin/sora-receipt-viewer-trial.rs"
+required-features = ["receipt-viewer-trial"]
 
 [dependencies]
 rmcp = { version = "=3.12.0", features = ["transport-io"] }

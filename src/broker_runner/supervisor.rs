@@ -284,6 +284,16 @@ impl Job {
         self.lock().snapshot.clone()
     }
 
+    pub(super) fn receipt_outcome(&self) -> Option<crate::command_receipts::Outcome> {
+        let data=self.data.lock().ok()?;
+        let snapshot=&data.snapshot;
+        let confirmed=snapshot.terminal.is_some_and(|proof|
+            proof.active_processes==0 && snapshot.exit_code==Some(proof.exit_code))
+            && snapshot.cleanup_error.is_none();
+        map_receipt_outcome(snapshot.status,data.finished.is_some(),
+            confirmed,snapshot.ledger_error.is_none())
+    }
+
     pub(super) fn activity_status(&self) -> Result<JobStatus, crate::activity::InvalidMetadata> {
         self.data.lock().map(|data| data.snapshot.status).map_err(|_| crate::activity::InvalidMetadata)
     }
@@ -595,5 +605,50 @@ pub(super) fn wait_for_terminal(
             return Err(OperationError::new("TerminalEvidenceDeadline"));
         }
         thread::sleep(remaining.min(POLL));
+    }
+}
+
+fn map_receipt_outcome(
+    status: JobStatus, finished: bool, terminal_confirmed: bool, ledger_clean: bool,
+) -> Option<crate::command_receipts::Outcome> {
+    use crate::command_receipts::Outcome;
+    if !finished || !ledger_clean {
+        return None;
+    }
+    if status == JobStatus::OutcomeUnknown {
+        return Some(Outcome::OutcomeUnknown);
+    }
+    if !terminal_confirmed {
+        return None;
+    }
+    match status {
+        JobStatus::Completed => Some(Outcome::Completed),
+        JobStatus::Failed => Some(Outcome::Failed),
+        JobStatus::OutputLimit => Some(Outcome::OutputLimit),
+        JobStatus::Timeout => Some(Outcome::Timeout),
+        JobStatus::Cancelled => Some(Outcome::Cancelled),
+        JobStatus::OutputIncomplete => Some(Outcome::OutputIncomplete),
+        JobStatus::Running | JobStatus::Cancelling | JobStatus::OutcomeUnknown | JobStatus::Error => None,
+    }
+}
+
+#[test]
+fn command_receipts_runner_requires_terminal_evidence_and_clean_ledger() {
+    use crate::command_receipts::Outcome;
+    use JobStatus::*;
+    for (state, expected) in [
+        (Completed, Outcome::Completed), (Failed, Outcome::Failed),
+        (Timeout, Outcome::Timeout), (Cancelled, Outcome::Cancelled),
+        (OutputLimit, Outcome::OutputLimit), (OutputIncomplete, Outcome::OutputIncomplete),
+        (OutcomeUnknown, Outcome::OutcomeUnknown),
+    ] {
+        assert_eq!(map_receipt_outcome(state, true, true, true), Some(expected));
+        assert_eq!(map_receipt_outcome(state, false, true, true), None);
+        assert_eq!(map_receipt_outcome(state, true, true, false), None);
+        assert_eq!(map_receipt_outcome(state, true, false, true),
+            (state == OutcomeUnknown).then_some(Outcome::OutcomeUnknown));
+    }
+    for state in [Running, Cancelling, Error] {
+        assert_eq!(map_receipt_outcome(state, true, true, true), None);
     }
 }

@@ -10,6 +10,7 @@ use crate::{
     broker_policy::{BrokerPolicy, Decision},
     broker_runner::{InteractiveLaunch, InteractivePython, JobOutput, JobView, LaunchCommand, RequestStatus, RunnerError, SessionId},
     interactive_input::InputEnvelope,
+    command_receipts::{Receipt, live::Ingress},
     owner_review::OwnerReview,
     owner_storage::{StorageError, fixed_volume_name, open_plain_leaf, pin_executable_directory_chain},
     read_files::{DosPath, Walk},
@@ -27,16 +28,40 @@ pub(super) struct Backend {
     source_review: Option<Arc<source_review::SourceReview>>,
     interactive_python: Option<Arc<InteractivePython>>,
     window_action: Option<WindowPilot>,
+    command_receipts: Option<Ingress>,
+    #[cfg(test)]
+    pub(super) test_receipt_lookup: Option<Box<dyn Fn(&str) -> Result<Option<Receipt>, ()> + Send + Sync>>,
 }
 
 impl Backend {
     pub(super) fn new(policy: BrokerPolicy, review: OwnerReview) -> Self {
         Self { policy: Arc::new(policy), reviews: Dispatcher::new(review), pilot: None, source_review: None,
-            interactive_python: None, window_action: None }
+            interactive_python: None, window_action: None, command_receipts: None,
+            #[cfg(test)]
+            test_receipt_lookup: None }
     }
 
-    pub(super) fn enable_window_action(&mut self, app: String, owner: crate::broker_link::OwnerEvidence) {
-        self.window_action=Some(WindowPilot::new(app,owner,Arc::clone(&self.reviews.review)));
+    pub(super) fn set_command_receipts(&mut self, ingress: Ingress) -> bool {
+        let Some(review) = Arc::get_mut(&mut self.reviews.review) else { return false };
+        {
+            let Ok(mut jobs) = review.jobs().lock() else { return false };
+            jobs.set_command_receipts(ingress.clone());
+        }
+        review.set_command_receipts(ingress.clone());
+        self.command_receipts = Some(ingress);
+        true
+    }
+
+    fn receipt_lookup(&self, id: &str) -> Option<Result<Option<Receipt>, ()>> {
+        #[cfg(test)]
+        if let Some(lookup) = &self.test_receipt_lookup { return Some(lookup(id)); }
+        self.command_receipts.as_ref().map(|source| source.lookup(id))
+    }
+
+    pub(super) fn enable_window_action(&mut self, app: String, owner: crate::broker_link::OwnerEvidence,
+        log: Option<crate::window_action_log::Sink>,
+    ) {
+        self.window_action=Some(WindowPilot::new(app,owner,Arc::clone(&self.reviews.review),log));
     }
 
     pub(super) fn enable_interactive(&mut self, python: Arc<InteractivePython>) {
@@ -75,6 +100,11 @@ impl Backend {
             pilot.retire();
         }
         self.reviews.retire_reviews();
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_receipt_origin(&mut self,origin:crate::command_receipts::synthetic::Origin) {
+        self.reviews.receipt_origin=origin;
     }
 
     pub(super) fn request_id_for(&self, id: &str) -> Option<String> {
@@ -340,7 +370,16 @@ impl Backend {
                     result["pending_id"] = json!(pending.pending_id());
                     result
                 } else {
-                    json!({"status": "UNKNOWN"})
+                    match self.receipt_lookup(id) {
+                        None => json!({"status": "UNKNOWN"}),
+                        Some(Ok(None)) => json!({"status": "UNKNOWN", "receipt": "NOT_FOUND"}),
+                        Some(Err(())) => json!({"status": "UNKNOWN", "receipt": "UNAVAILABLE"}),
+                        Some(Ok(Some(receipt))) => json!({
+                            "status": "RECORDED", "recorded_outcome": receipt.outcome(),
+                            "observed_at_utc": receipt.observed_at_utc(), "source": "RECEIPT",
+                            "origin_verified": false, "auto_retry": false
+                        }),
+                    }
                 };
                 result["request_id"] = json!(id);
                 Ok(result)

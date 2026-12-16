@@ -800,14 +800,32 @@ mod stage_two {
     }
 
     #[test]
+    fn window_action_paired_review_labels_the_new_image_as_the_only_approval() {
+        use crate::window_action::{Operation,Preview};
+        let make=|c| Preview{rgb:[c,0,0].repeat(32*40),width:32,height:40,point:[16,20]};
+        for language in [Language::Ja,Language::En] {
+            let op=Operation::SetText("synthetic only".into());
+            let old=make(30);
+            let new=make(60);
+            let proposal=WindowActionProposal::comparison("Synthetic.App_0123456789abc",&op,&old,&new).unwrap();
+            let d=DisplayText::file(&FileProposal::WindowAction(proposal),language).unwrap();
+            let expected=if language==Language::Ja {"今回は右の画像だけを承認"} else {"This approval applies only to the right-hand picture"};
+            assert!(d.overview.iter().any(|line|line.contains(expected)));
+            let pic=d.picture.unwrap();
+            assert_eq!((pic.width,pic.height,pic.point),(72,40,[56,20]));
+        }
+    }
+
+
+    #[test]
     fn window_action_review_has_bilingual_fixed_rows_and_exact_redacted_text() {
         use crate::window_action::{Direction,Operation};
         for (lang, badge, names) in [
-            (Language::Ja,"画面操作",["印の部品を1回押す","印から上へ1回スクロールする","印から下へ1回スクロールする","印の欄の中身を全部、下の文字に置き換える"]),
-            (Language::En,"Operate a window",["Press the marked item once","Scroll up once from the mark","Scroll down once from the mark","Replace everything in the marked field with the text below"]),
+            (Language::Ja,"画面操作",["印の部品を1回押す","印から上へ1回スクロールする","印から下へ1回スクロールする","印の欄の中身を全部、下の文字に置き換える","印の入力欄にフォーカスだけを移す。文字の入力や送信はしない"]),
+            (Language::En,"Operate a window",["Press the marked item once","Scroll up once from the mark","Scroll down once from the mark","Replace everything in the marked field with the text below","Focus the marked text field only. No typing or submission."]),
         ] {
             for (i,op) in [Operation::Click,Operation::Scroll(Direction::Up),Operation::Scroll(Direction::Down),
-                Operation::SetText(" 動作確認 ".into())].iter().enumerate() {
+                Operation::SetText(" 動作確認 ".into()),Operation::FocusOnly].iter().enumerate() {
                 let d=sample_window_action(lang,op,32,40,[5,6]);
                 assert_eq!(d.header.badge,badge);
                 assert_eq!(d.rows[1].1,names[i]);
