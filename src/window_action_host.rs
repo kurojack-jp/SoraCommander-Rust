@@ -246,7 +246,7 @@ pub(crate) fn refusal(id: Option<&str>, error: &'static str) -> Value {
 fn with_next(mut value: Value, request: bool) -> Value {
     let next = match value["status"].as_str() {
         Some("PENDING") => "Call window_action_status with the same action_id. Never send the request again.",
-        Some("SENT") => "Take a new picture and look at it. Sent does not mean saved or finished.",
+        Some("SENT") => "Sent only means the input was delivered, not that it was saved or finished. Take one new picture of the same window and compare it with what you expected. Report SENT and what you see separately: EXPECTED, NO_VISIBLE_CHANGE, or INDETERMINATE if another window is open, the place is gone or unreadable, or you are unsure. This is a visual judgement, not proof. Saving was not checked. Unless it is EXPECTED, stop and ask the Owner. Never repeat the operation, press Enter or click just to check.",
         Some("NOT_STARTED") if value["required_action"] == sora_commander_rust::broker_wire::window_action::TAKE_NEW_FOREGROUND_PICTURE =>
             "The application was brought to the front, then the approved image no longer matched. The requested focus or text operation did not run. Ask the Owner to keep the application in front, call capture_window once and inspect the fresh image. Report what you see and wait for a new instruction. Do not resend; any new action requires a fresh image and its own Owner approval.",
         Some("NOT_STARTED") if value["required_action"] == "TAKE_NEW_PICTURE" =>
@@ -468,6 +468,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn window_action_sent_from_status_gives_the_same_guidance_without_a_second_request() {
+        let offers = Arc::new(AtomicUsize::new(0));
+        let calls = offers.clone();
+        let host = WindowActions::new(BrokerRead::with_window_exchange(move |plan,admit| {
+            assert!(admit());
+            let frame: Value = serde_json::from_slice(&plan.frame()[4..]).unwrap();
+            let result = if frame["action"] == "window_action_status" {
+                json!({"status":"SENT","required_action":"TAKE_NEW_PICTURE"})
+            } else {
+                assert_eq!(frame["action"],"request_window_action");
+                calls.fetch_add(1,Ordering::SeqCst);
+                json!({"status":"PENDING"})
+            };
+            Ok(response(plan,result))
+        }));
+        retain(&host,Instant::now());
+        assert_eq!(host.request(request(A)).await["status"],"PENDING");
+        let terminal = host.status(status(A)).await;
+        assert_eq!(terminal["status"],"SENT");
+        assert!(terminal["next"].as_str().unwrap().contains("NO_VISIBLE_CHANGE"));
+        assert_eq!(terminal["auto_retry"],false);
+        assert_eq!(offers.load(Ordering::SeqCst),1);
+    }
+
+    #[tokio::test]
     async fn window_action_uncertain_or_refused_returns_fixed_guidance() {
         for (result, wanted, stays_open) in [
             (None,"REFUSED",false),
@@ -493,6 +518,13 @@ mod tests {
             assert!(!reply.to_string().contains(SECRET));
             assert_eq!(reply["auto_retry"],false);
             let advice = reply["next"].as_str().unwrap();
+            if wanted == "SENT" {
+                for phrase in ["EXPECTED", "NO_VISIBLE_CHANGE", "INDETERMINATE", "Saving was not checked", "Never repeat the operation"] {
+                    assert!(advice.contains(phrase), "{advice}");
+                }
+            } else {
+                assert!(!advice.contains("NO_VISIBLE_CHANGE"), "{advice}");
+            }
             if stays_open { assert!(advice.starts_with("It may have happened.")); }
             if reply["error"]=="Busy" { assert!(!advice.contains("window_action_status")); }
             assert!(matches!(host.request(request(A)).await["error"].as_str(),Some("ActionIdUsed"|"PictureNotLatest")));

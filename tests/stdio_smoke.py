@@ -470,7 +470,7 @@ def check_diagnostics(tools, diagnostic, status, fixture):
         "registered_tool_count": len(rows),
         "registered_tool_names": [row["name"] for row in rows],
         "tool_schema_sha256": expected_digest,
-        "installed_distribution_version": "0.1.1",
+        "installed_distribution_version": "0.1.2",
         "read_roots_configured": count > 0,
         "edit_pilot_attached": False,
         "chatgpt_tool_visibility": "UNVERIFIED",

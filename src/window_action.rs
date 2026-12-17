@@ -19,6 +19,7 @@ const PATCH_EDGE: usize = 96;
 const TILE_EDGE: usize = 12;
 const MAX_DESCENDANTS: usize = 4_000;
 const POLL: Duration = Duration::from_millis(100);
+const TEXT_FOCUS_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Direction { Up, Down }
@@ -479,6 +480,7 @@ fn notepad_document(app:&str, op:&Operation, kind:i32) -> bool {
 }
 const HYPERLINK: i32 = 50005;
 const LIST_ITEM: i32 = 50007;
+const LIST: i32 = 50008;
 const MENU_ITEM: i32 = 50011;
 const TAB_ITEM: i32 = 50019;
 const TEXT: i32 = 50020;
@@ -556,6 +558,7 @@ struct CharTarget {
     pid: u32,
     candidate: usize,
     document: bool,
+    combo: bool,
 }
 
 enum Prepared<R,T,E> {
@@ -606,7 +609,13 @@ trait Backend {
     fn focus_window(&self, hwnd: usize, end: Instant) -> Result<FocusWindow, Reason>;
     fn own_pid(&self) -> u32;
     fn set_focus(&self, e: &Self::TextReady, end: Instant) -> Result<(), Reason>;
-    fn has_focus(&self, e: &Self::TextReady, end: Instant) -> Result<bool, Reason>;
+    // None means the provider gave no readable answer. It is not the same as "no focus".
+    fn has_focus(&self, e: &Self::TextReady, end: Instant) -> Result<Option<bool>, Reason>;
+    fn focused(&self, ctx: &Self::Context, end: Instant) -> Result<Option<Self::Element>, Reason>;
+    fn text_element<'a>(&self, e: &'a Self::TextReady) -> &'a Self::Element;
+    fn controlled(&self, e: &Self::Element, end: Instant) -> Result<Vec<Self::Element>, Reason>;
+    // Every Edit and ComboBox in this top-level window.
+    fn text_fields(&self, ctx: &Self::Context, hwnd: usize, end: Instant) -> Result<Vec<Self::Element>, Reason>;
     fn focusable(&self, e: &Self::Element, end: Instant) -> Result<bool, Reason>;
     fn set_element_focus(&self, e: &Self::Element, end: Instant) -> Result<(), Reason>;
     fn element_has_focus(&self, e: &Self::Element, end: Instant) -> Result<bool, Reason>;
@@ -820,31 +829,97 @@ fn diagnose_char_target(b: &impl Backend, root: usize, pid: u32, end: Instant)
     Err((Reason::TargetChanged,site))
 }
 
+// A web combo box keeps the caret while UIA reports focus on its highlighted row.
+// Accept only a row inside a list that this same approved field says it controls,
+// and only when no other field in the window says it controls that list.
+// Accepted limit (Owner, 2026-12-17): this does not prove where the caret is, so an app that
+// hides the link, or moves the focus by itself, could take the text elsewhere in the same window.
+fn text_focused<B: Backend>(
+    b: &B, ctx: &B::Context, ready: &B::TextReady, target: &CharTarget, end: Instant,
+) -> Result<bool,Reason> {
+    match step(b,end,|| b.has_focus(ready,end))? {
+        Some(true) => return Ok(true),
+        Some(false) if target.combo => {}
+        Some(false) => return Ok(false),
+        None => return Err(Reason::Unavailable),
+    }
+    focus_on_own_row(b,ctx,ready,target,end)
+}
+
+fn focus_on_own_row<B: Backend>(
+    b: &B, ctx: &B::Context, ready: &B::TextReady, target: &CharTarget, end: Instant,
+) -> Result<bool,Reason> {
+    let Some(row) = step(b,end,|| b.focused(ctx,end))? else { return Ok(false); };
+    if step(b,end,|| b.pid(&row,end))? != target.pid
+        || step(b,end,|| b.kind(&row,end))? != LIST_ITEM { return Ok(false); }
+    let field = b.text_element(ready);
+    let links = |e: &B::Element, list: &B::Element| -> Result<bool,Reason> {
+        for linked in step(b,end,|| b.controlled(e,end))? {
+            if step(b,end,|| b.same_element(ctx,&linked,list,end))? { return Ok(true); }
+        }
+        Ok(false)
+    };
+    let mut at = row;
+    for _ in 0..4 {
+        let Some(parent) = step(b,end,|| b.parent(ctx,&at,end))? else { return Ok(false); };
+        if step(b,end,|| b.pid(&parent,end))? != target.pid { return Ok(false); }
+        if step(b,end,|| b.kind(&parent,end))? == LIST {
+            // The nearest list decides.
+            if !links(field,&parent)? { return Ok(false); }
+            let mut own = false;
+            for other in step(b,end,|| b.text_fields(ctx,target.root,end))? {
+                if !links(&other,&parent)? { continue; }
+                if !step(b,end,|| b.same_element(ctx,&other,field,end))? { return Ok(false); }
+                own = true;
+            }
+            return Ok(own);
+        }
+        at = parent;
+    }
+    Ok(false)
+}
+
 fn send_chars<B: Backend>(
-    b: &B, ready: &B::TextReady, target: CharTarget, text: &str, end: Instant, stop: &mut StopNote,
+    b: &B, ctx: &B::Context, ready: &B::TextReady, target: CharTarget, text: &str, end: Instant, stop: &mut StopNote,
 ) -> Result<(),Reason> {
     // Called only after issue. Even focus or selection alone can change the target.
-    stop.site = "deliver_focus";
-    let until = b.now().checked_add(Duration::from_millis(500)).unwrap_or(end).min(end);
-    step(b,until,|| b.set_focus(ready,until))?;
-    while !step(b,until,|| b.has_focus(ready,until))? {
+    let until = b.now().checked_add(TEXT_FOCUS_WAIT).unwrap_or(end).min(end);
+    stop.site = "deliver_focus_call_timeout";
+    step(b,until,|| b.set_focus(ready,until)).inspect_err(|reason| {
+        if *reason != Reason::Timeout { stop.site = "deliver_focus_refused"; }
+    })?;
+    stop.site = "deliver_focus_not_arrived";
+    while !text_focused(b,ctx,ready,&target,until).inspect_err(|reason| {
+        if *reason != Reason::Timeout { stop.site = "deliver_focus_query_failed"; }
+    })? {
         step(b,until,|| { b.sleep(POLL.min(until.saturating_duration_since(b.now()))); Ok(()) })?;
     }
 
-    if target.document {
+    let dest = if target.document {
         stop.site="deliver_document_before_select";
         if checked_char_target(b,target.root,target.pid,end)?!=target.candidate {return Err(Reason::TargetChanged);}
         if !step(b,end,|| b.front(target.root))? {return Err(Reason::NotInFront);}
         if !step(b,end,|| b.enabled_without_popup(target.root))? {return Err(Reason::OtherWindow);}
-    }
+        target.candidate
+    } else {
+        diagnose_char_target(b,target.root,target.pid,end).map_err(|(reason,site)| {
+            stop.site=site;
+            reason
+        })?
+    };
     stop.site = "deliver_select";
     step(b,end,|| b.select_text(ready,end))?;
-    if target.document && !step(b,end,|| b.has_focus(ready,end))? {return Err(Reason::TargetChanged);}
+    stop.site = "deliver_char_focus_lost";
+    if !text_focused(b,ctx,ready,&target,end).inspect_err(|reason| {
+        if *reason != Reason::Timeout { stop.site = "deliver_char_focus_query_failed"; }
+    })? {return Err(Reason::TargetChanged);}
+    stop.site = "deliver_char_popup";
+    if !step(b,end,|| b.enabled_without_popup(target.root))? {return Err(Reason::OtherWindow);}
     let candidate = diagnose_char_target(b,target.root,target.pid,end).map_err(|(reason,site)| {
         stop.site=site;
         reason
     })?;
-    if candidate != target.candidate {
+    if candidate != dest {
         stop.site="deliver_char_target_handle_changed";
         return Err(Reason::TargetChanged);
     }
@@ -858,10 +933,19 @@ fn send_chars<B: Backend>(
         return Err(Reason::Timeout);
     }
 
-    stop.site = "deliver_char_post";
     for unit in text.encode_utf16() {
+        stop.site = "deliver_char_target_changed_while_typing";
+        let focused = diagnose_char_target(b,target.root,target.pid,end)
+            .map_err(|(reason,_)| if reason == Reason::Timeout { reason } else { Reason::TargetChanged })?;
+        if focused != dest { return Err(Reason::TargetChanged); }
+        stop.site = "deliver_char_front_lost_while_typing";
+        if !step(b,end,|| b.front(target.root)).map_err(|reason|
+            if reason == Reason::Timeout { reason } else { Reason::NotInFront })? {
+            return Err(Reason::NotInFront);
+        }
+        stop.site = "deliver_char_post";
         if b.now() >= end { return Err(Reason::Timeout); }
-        if !b.post_char(target.candidate,unit) { return Err(Reason::Unavailable); }
+        if !b.post_char(dest,unit) { return Err(Reason::Unavailable); }
     }
     Ok(())
 }
@@ -1020,17 +1104,17 @@ fn deliver_diagnosed<B: Backend>(
             let candidate = checked_char_target(b,hwnd,o.state.pid,end)?;
             stop.site = "deliver_front";
             if !step(b,end,|| b.front(hwnd))? { return Err(Reason::NotInFront); }
-            Prepared::Text(text,CharTarget {root:hwnd,pid:o.state.pid,candidate,document})
+            Prepared::Text(text,CharTarget {root:hwnd,pid:o.state.pid,candidate,document,combo:kind==COMBO_BOX})
         } else {
             Prepared::Direct(ready.expect("click or scroll has a prepared call"))
         };
         Ok((ready,ctx))
     };
-    let (ready,_ctx) = match preflight() {
+    let (ready,ctx) = match preflight() {
         Ok(pair) => pair,
         Err(reason) => return Delivery::NotStarted(reason),
     };
-    // _ctx outlives the prepared COM call; on early stop release the call first.
+    // ctx outlives the prepared COM call; on early stop release the call first.
     stop.site = "deliver_deadline";
     if b.now() >= end {
         drop(ready);
@@ -1049,7 +1133,7 @@ fn deliver_diagnosed<B: Backend>(
         (Prepared::Focus {element,root,pid},Operation::FocusOnly) =>
             focus_only(b,&element,root,pid,end,stop).is_ok(),
         (Prepared::Text(ready,target),Operation::SetText(text)) =>
-            send_chars(b,&ready,target,text,end,stop).is_ok(),
+            send_chars(b,&ctx,&ready,target,text,end,stop).is_ok(),
         _ => unreachable!("prepared text without SetText"),
     };
     if sent { Delivery::Sent } else { Delivery::Unknown }
@@ -1342,10 +1426,23 @@ mod tests {
         runtime: Cell<Option<i32>>,
         delivery: Cell<bool>,
         focus_result: Cell<bool>,
+        focus_late_reads: Cell<usize>,
+        focused_row: Cell<Option<usize>>,
+        field_links: Vec<(usize,Vec<usize>)>,
+        window_fields: Vec<usize>,
+        row_lost_on_select: Cell<bool>,
+        share_on_select: Cell<bool>,
+        shared_now: Cell<bool>,
+        focus_unreadable: Cell<bool>,
         focusable: Cell<bool>,
         select_result: Cell<bool>,
         text_pattern: Cell<bool>,
         char_windows: Cell<[FocusWindow;2]>,
+        char_script: Vec<(usize,FocusWindow)>,
+        char_front_script: Vec<(usize,bool)>,
+        expire_focus_call: Cell<Option<usize>>,
+        move_focus_on_select: Cell<bool>,
+        popup_on_select: Cell<bool>,
         char_front: Cell<[bool;2]>,
         process_id: Cell<u32>,
         expire_at_recheck: Cell<bool>,
@@ -1363,9 +1460,11 @@ mod tests {
                 front:Cell::new(false),raise_works:Cell::new(true),other:Cell::new(false),
                 covered:Cell::new(false),nonclient:Cell::new(false),pane:Cell::new(0),
                 candidate_pid:Cell::new(7),anchor_pid:Cell::new(7),facts:Cell::new(facts(BUTTON)),parents:Vec::new(),readings:Vec::new(),read_index:Cell::new(0),checked_handles:RefCell::new(Vec::new()),
-                draw_changed:Cell::new(false),changed_tiles:Cell::new(0),runtime:Cell::new(Some(123456789)),delivery:Cell::new(true),focus_result:Cell::new(true),focusable:Cell::new(true),
+                draw_changed:Cell::new(false),changed_tiles:Cell::new(0),runtime:Cell::new(Some(123456789)),delivery:Cell::new(true),focus_result:Cell::new(true),focus_late_reads:Cell::new(0),focused_row:Cell::new(None),field_links:Vec::new(),window_fields:Vec::new(),row_lost_on_select:Cell::new(false),share_on_select:Cell::new(false),shared_now:Cell::new(false),focus_unreadable:Cell::new(false),focusable:Cell::new(true),
                 select_result:Cell::new(true),text_pattern:Cell::new(true),
                 char_windows:Cell::new([FocusWindow{hwnd:11,pid:7,root:1};2]),
+                char_script:Vec::new(),char_front_script:Vec::new(),expire_focus_call:Cell::new(None),
+                move_focus_on_select:Cell::new(false),popup_on_select:Cell::new(false),
                 char_front:Cell::new([true;2]),process_id:Cell::new(55),expire_at_recheck:Cell::new(false),
                 post_failure:Cell::new(None),char_units:RefCell::new(Vec::new()),text_element:Cell::new(None),
                 provider_calls:RefCell::new(Vec::new()),sent:Cell::new(None)}
@@ -1639,12 +1738,15 @@ mod tests {
         }
         fn focus_window(&self,_:usize,_:Instant)->Result<FocusWindow,Reason> {
             self.log("focus_window")?;
-            let phase = usize::from(calls(self,"focus_window") > 1);
-            self.front.set(self.char_front.get()[phase]);
-            if phase == 1 && self.expire_at_recheck.get() {
+            let call = calls(self,"focus_window");
+            let phase = usize::from(call > 1);
+            self.front.set(self.char_front_script.iter().find(|(n,_)| *n==call)
+                .map_or(self.char_front.get()[phase],|(_,front)| *front));
+            if (phase == 1 && self.expire_at_recheck.get()) || self.expire_focus_call.get()==Some(call) {
                 self.clock.set(self.now()+Duration::from_secs(30));
             }
-            Ok(self.char_windows.get()[phase])
+            Ok(self.char_script.iter().find(|(n,_)| *n==call)
+                .map_or(self.char_windows.get()[phase],|(_,window)| *window))
         }
         fn own_pid(&self)->u32 { self.process_id.get() }
         fn set_focus(&self,e:&usize,_:Instant)->Result<(),Reason> {
@@ -1653,21 +1755,44 @@ mod tests {
             self.text_element.set(Some(*e));
             Ok(())
         }
-        fn has_focus(&self,e:&usize,_:Instant)->Result<bool,Reason> {
+        fn has_focus(&self,e:&usize,_:Instant)->Result<Option<bool>,Reason> {
             self.log("has_focus")?;
             assert_eq!(Some(*e),self.text_element.get());
-            Ok(self.focus_result.get())
+            if self.focus_unreadable.get() { return Ok(None); }
+            let late=self.focus_late_reads.get();
+            if late > 0 { self.focus_late_reads.set(late-1); return Ok(Some(false)); }
+            Ok(Some(self.focus_result.get()))
+        }
+        fn focused(&self,_:&(),_:Instant)->Result<Option<usize>,Reason> {
+            self.log("focused")?;
+            Ok(self.focused_row.get())
+        }
+        fn text_element<'a>(&self,e:&'a usize)->&'a usize { e }
+        fn controlled(&self,e:&usize,_:Instant)->Result<Vec<usize>,Reason> {
+            self.log("controlled")?;
+            let identity=self.reading(*e).map_or(*e,|r|r.identity);
+            if identity==600 && self.shared_now.get() { return Ok(vec![302]); }
+            Ok(self.field_links.iter().find(|(id,_)| *id==identity).map(|(_,l)| l.clone()).unwrap_or_default())
+        }
+        fn text_fields(&self,_:&(),hwnd:usize,_:Instant)->Result<Vec<usize>,Reason> {
+            self.log("text_fields")?;
+            assert_eq!(hwnd,1);
+            Ok(self.window_fields.clone())
         }
         fn focusable(&self,_:&usize,_:Instant)->Result<bool,Reason> {
             self.log("focusable")?;
             Ok(self.focusable.get())
         }
         fn set_element_focus(&self,e:&usize,end:Instant)->Result<(),Reason> { self.set_focus(e,end) }
-        fn element_has_focus(&self,e:&usize,end:Instant)->Result<bool,Reason> { self.has_focus(e,end) }
+        fn element_has_focus(&self,e:&usize,end:Instant)->Result<bool,Reason> { Ok(self.has_focus(e,end)?==Some(true)) }
         fn select_text(&self,e:&usize,_:Instant)->Result<(),Reason> {
             self.log("select_text")?;
             assert_eq!(Some(*e),self.text_element.get());
             self.provider_calls.borrow_mut().push(("Select",*e));
+            if self.move_focus_on_select.get() {self.focus_result.set(false);}
+            if self.row_lost_on_select.get() {self.focused_row.set(None);}
+            if self.share_on_select.get() {self.shared_now.set(true);}
+            if self.popup_on_select.get() {self.other.set(true);}
             if self.select_result.get() {Ok(())} else {Err(Reason::Unavailable)}
         }
         fn post_char(&self,hwnd:usize,unit:u16)->bool {
@@ -1685,8 +1810,11 @@ mod tests {
     }
 
     const TEXT_DELIVERY_TAIL: &[&str] = &["observe","front","ready","focus_window","front",
-        "issue","set_focus","has_focus","select_text","focus_window","front","send",
-        "post_char","post_char","post_char","post_char"];
+        "issue","set_focus","has_focus","focus_window","select_text","has_focus","popup","focus_window","front",
+        "focus_window","front","send","post_char",
+        "focus_window","front","post_char",
+        "focus_window","front","post_char",
+        "focus_window","front","post_char"];
 
     fn text_units(text: &str) -> Vec<(usize,u16)> {
         text.encode_utf16().map(|unit|(11,unit)).collect()
@@ -1820,8 +1948,8 @@ mod tests {
 
     #[test]
     fn set_text_post_issue_stops_are_unknown_without_typing() {
-        for (case,site) in [(0,"deliver_focus"),(1,"deliver_select"),
-            (2,"deliver_char_target_handle_changed"),(3,"deliver_char_target_not_foreground"),
+        for (case,site) in [(0,"deliver_focus_not_arrived"),(1,"deliver_select"),
+            (3,"deliver_char_target_not_foreground"),
             (4,"deliver_char_target_timeout"),(5,"deliver_char_target_missing"),
             (6,"deliver_char_target_other_process"),(7,"deliver_char_target_other_window")] {
             let b=Fake::scripted(vec![edit_box()]);
@@ -1830,7 +1958,6 @@ mod tests {
             match case {
                 0 => b.focus_result.set(false),
                 1 => b.select_result.set(false),
-                2 => windows[1].hwnd=12,
                 3 => b.char_front.set([true,false]),
                 4 => b.expire_at_recheck.set(true),
                 5 => windows[1].hwnd=0,
@@ -1844,10 +1971,268 @@ mod tests {
             assert_eq!(stop.site,site);
             assert_eq!(calls(&b,"issue"),1);
             assert_eq!(calls(&b,"set_focus"),1);
-            assert_eq!(calls(&b,"select_text"),usize::from(case!=0));
-            assert_eq!(calls(&b,"focus_window"),if case < 2 {1} else {2});
+            assert_eq!(calls(&b,"select_text"),usize::from(case==1 || case==3));
+            assert_eq!(calls(&b,"focus_window"),match case {0=>1,3=>3,_=>2});
             assert!(b.char_units.borrow().is_empty());
         }
+    }
+
+    #[test]
+    fn set_text_focus_stops_name_their_cause_and_type_nothing() {
+        let plain=Fake::scripted(vec![edit_box()]);
+        let i=plain.inspected(text_operation());
+        assert_eq!(plain.go(i,true),Delivery::Sent);
+        let at=|name| plain.trace.borrow().iter().position(|s| *s==name).unwrap();
+        let (set,read)=(at("set_focus"),at("has_focus"));
+        for (fail,stall,site,reads) in [
+            (Some(set),None,"deliver_focus_refused",0),
+            (None,Some(set),"deliver_focus_call_timeout",0),
+            (Some(read),None,"deliver_focus_query_failed",1),
+            (None,Some(read),"deliver_focus_not_arrived",1)] {
+            let b=Fake::scripted(vec![edit_box()]);
+            let i=b.inspected(text_operation());
+            b.fail.set(fail);
+            b.stall.set(stall);
+            let mut stop=StopNote::at("test");
+            assert_eq!(deliver_diagnosed(&b,i,b.end(),|| {b.log("issue").unwrap(); true},&mut stop),
+                Delivery::Unknown);
+            assert_eq!(stop.site,site);
+            for (name,count) in [("issue",1),("set_focus",1),("has_focus",reads),("select_text",0)] {
+                assert_eq!(calls(&b,name),count,"{site} {name}");
+            }
+            assert!(b.char_units.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn set_text_waits_up_to_two_seconds_for_focus_and_asks_once() {
+        // Reads happen every 100 ms: 19 late reads arrive at 1.9 s, 20 would need the full 2 s.
+        for (late,result) in [(0,Delivery::Sent),(6,Delivery::Sent),(19,Delivery::Sent),(20,Delivery::Unknown)] {
+            let b=Fake::scripted(vec![edit_box()]);
+            let i=b.inspected(text_operation());
+            b.focus_late_reads.set(late);
+            let sent=result==Delivery::Sent;
+            let mut stop=StopNote::at("test");
+            assert_eq!(deliver_diagnosed(&b,i,b.end(),|| {b.log("issue").unwrap(); true},&mut stop),result);
+            if !sent { assert_eq!(stop.site,"deliver_focus_not_arrived"); }
+            assert_eq!(calls(&b,"set_focus"),1);
+            assert_eq!(calls(&b,"select_text"),usize::from(sent));
+            assert_eq!(b.char_units.borrow().is_empty(),!sent);
+        }
+    }
+
+    // The approved combo box keeps the caret, but UIA reports focus on a row of its list:
+    // row 300, group 301, list 302. Handle 1000 is the approved field (identity 5).
+    fn combo_with_focused_row() -> Fake {
+        let mut b=Fake::scripted(vec![reading(5,COMBO_BOX)]);
+        b.parents=[(300,LIST_ITEM),(301,GROUP),(302,LIST)].into_iter()
+            .map(|(id,kind)| FakeParent {id,..parent_of(kind)}).collect();
+        b.focus_result.set(false);
+        b.focused_row.set(Some(300));
+        b.field_links=vec![(5,vec![302])];
+        b.window_fields=vec![600,1000,601];
+        b
+    }
+
+    #[test]
+    fn set_text_accepts_focus_on_a_row_of_the_approved_combo_boxs_own_list() {
+        let b=combo_with_focused_row();
+        let i=b.inspected(Operation::SetText(FOCUS_TEST_TEXT.into()));
+        b.char_windows.set([focus_fixture(11),focus_fixture(12)]);
+        assert_focus_delivery(&b,i,Delivery::Sent,None,FOCUS_TEST_TEXT,12);
+        assert_eq!(calls(&b,"text_fields"),2); // Before selection and again before typing.
+    }
+
+    #[test]
+    fn set_text_refuses_a_row_of_a_list_that_another_field_also_controls() {
+        for (links,fields,pass) in [
+            (vec![(5,vec![302]),(600,vec![302])],vec![600,1000],false), // Another field shares the list.
+            (vec![(5,vec![302]),(600,vec![999,302])],vec![1000,600],false),
+            (vec![(5,vec![302])],vec![600,601],false), // The approved field is not in the window.
+            (vec![(5,vec![302])],vec![],false),
+            (vec![(5,vec![302]),(600,vec![999])],vec![600,1000,601],true)] {
+            let mut b=combo_with_focused_row();
+            b.field_links=links;
+            b.window_fields=fields;
+            let i=b.inspected(text_operation());
+            let mut stop=StopNote::at("test");
+            let result=deliver_diagnosed(&b,i,b.end(),|| {b.log("issue").unwrap(); true},&mut stop);
+            assert_eq!(result,if pass {Delivery::Sent} else {Delivery::Unknown});
+            if !pass { assert_eq!(stop.site,"deliver_focus_not_arrived"); }
+            assert_eq!(b.char_units.borrow().is_empty(),!pass);
+        }
+        // A second field that starts sharing the list after selection stops before any character.
+        let mut b=combo_with_focused_row();
+        b.window_fields=vec![1000,600];
+        b.field_links=vec![(5,vec![302]),(600,vec![])];
+        let i=b.inspected(text_operation());
+        let mut stop=StopNote::at("test");
+        b.share_on_select.set(true);
+        assert_eq!(deliver_diagnosed(&b,i,b.end(),|| {b.log("issue").unwrap(); true},&mut stop),Delivery::Unknown);
+        assert_eq!(stop.site,"deliver_char_focus_lost");
+        assert!(b.char_units.borrow().is_empty());
+    }
+
+    #[test]
+    fn set_text_stops_when_the_focus_state_is_unreadable() {
+        for combo in [true,false] {
+            let b=if combo {combo_with_focused_row()} else {Fake::scripted(vec![edit_box()])};
+            b.focus_unreadable.set(true);
+            let i=b.inspected(text_operation());
+            let mut stop=StopNote::at("test");
+            assert_eq!(deliver_diagnosed(&b,i,b.end(),|| {b.log("issue").unwrap(); true},&mut stop),
+                Delivery::Unknown);
+            assert_eq!(stop.site,"deliver_focus_query_failed");
+            assert_eq!((calls(&b,"has_focus"),calls(&b,"focused"),calls(&b,"select_text")),(1,0,0));
+            assert!(b.char_units.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn set_text_accepts_a_combo_box_that_reports_its_own_focus() {
+        // Seen on Hermes when no row is highlighted.
+        let b=combo_with_focused_row();
+        b.focus_result.set(true);
+        b.focused_row.set(None);
+        let i=b.inspected(text_operation());
+        assert_eq!(b.go(i,true),Delivery::Sent);
+        assert_eq!(calls(&b,"text_fields"),0);
+    }
+
+    #[test]
+    fn set_text_refuses_a_focused_row_that_is_not_proven_to_be_the_fields_own() {
+        for case in 0..11 {
+            let mut b=combo_with_focused_row();
+            match case {
+                0=>b.field_links.clear(),
+                1=>b.field_links=vec![(5,vec![999])],
+                2=>b.field_links=vec![(5,vec![301])], // A link to something that is not the row's list.
+                3=>b.focused_row.set(None),
+                4=>b.parents[0].pid=8,
+                5=>b.parents[2].pid=8,
+                6=>b.parents[0].facts.kind=BUTTON,
+                7=>b.parents[2].facts.kind=GROUP,
+                8=>{b.parents.pop();},
+                9=>b.parents.insert(1,FakeParent {id:400,..parent_of(LIST)}), // A nearer, unlinked list.
+                _=>b.readings=vec![edit_box()], // A plain edit never uses this rule.
+            }
+            let i=b.inspected(text_operation());
+            let mut stop=StopNote::at("test");
+            assert_eq!(deliver_diagnosed(&b,i,b.end(),|| {b.log("issue").unwrap(); true},&mut stop),
+                Delivery::Unknown,"case {case}");
+            assert_eq!(stop.site,"deliver_focus_not_arrived","case {case}");
+            assert_eq!((calls(&b,"set_focus"),calls(&b,"select_text")),(1,0),"case {case}");
+            assert_eq!(calls(&b,"focused")==0,case==10,"case {case}");
+            assert!(b.char_units.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn set_text_row_focus_is_bounded_in_depth_and_stops_on_read_failure_or_loss() {
+        for (groups,result) in [(3,Delivery::Sent),(4,Delivery::Unknown)] {
+            let mut b=combo_with_focused_row();
+            b.parents.splice(1..2,(0..groups).map(|n| FakeParent {id:400+n,..parent_of(GROUP)}));
+            let i=b.inspected(text_operation());
+            assert_eq!(b.go(i,true),result,"{groups} groups");
+            assert_eq!(b.char_units.borrow().is_empty(),result!=Delivery::Sent);
+        }
+        let plain=combo_with_focused_row();
+        let i=plain.inspected(text_operation());
+        assert_eq!(plain.go(i,true),Delivery::Sent);
+        for name in ["focused","controlled","parent","same","text_fields"] {
+            let trace=plain.trace.borrow();
+            let issued=trace.iter().position(|s| *s=="issue").unwrap();
+            let at=issued+trace[issued..].iter().position(|s| *s==name).unwrap();
+            let b=combo_with_focused_row();
+            let i=b.inspected(text_operation());
+            b.fail.set(Some(at));
+            let mut stop=StopNote::at("test");
+            assert_eq!(deliver_diagnosed(&b,i,b.end(),|| {b.log("issue").unwrap(); true},&mut stop),
+                Delivery::Unknown);
+            assert_eq!(stop.site,"deliver_focus_query_failed");
+            assert!(b.char_units.borrow().is_empty());
+        }
+        let b=combo_with_focused_row();
+        b.row_lost_on_select.set(true);
+        let i=b.inspected(text_operation());
+        assert_focus_delivery(&b,i,Delivery::Unknown,Some("deliver_char_focus_lost"),"",11);
+    }
+
+    const FOCUS_TEST_TEXT: &str = "\u{52d5}\u{4f5c}\u{78ba}\u{8a8d}";
+
+    fn focus_fixture(hwnd: usize) -> FocusWindow { FocusWindow{hwnd,pid:7,root:1} }
+
+    fn assert_focus_delivery(b:&Fake,i:Inspection<()>,result:Delivery,site:Option<&str>,posts:&str,hwnd:usize) {
+        let mut stop=StopNote::at("test");
+        assert_eq!(deliver_diagnosed(b,i,b.end(),|| {b.log("issue").unwrap(); true},&mut stop),result);
+        if let Some(site)=site {assert_eq!(stop.site,site);}
+        assert_eq!(calls(b,"issue"),1);
+        assert_eq!(calls(b,"set_focus"),1);
+        assert_eq!(calls(b,"select_text"),1);
+        assert_eq!(*b.char_units.borrow(),posts.encode_utf16().map(|ch|(hwnd,ch)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn set_text_posts_only_to_the_window_focused_after_approval() {
+        let b=Fake::scripted(vec![edit_box()]);
+        let i=b.inspected(Operation::SetText(FOCUS_TEST_TEXT.into()));
+        b.char_windows.set([focus_fixture(11),focus_fixture(12)]);
+        assert_focus_delivery(&b,i,Delivery::Sent,None,FOCUS_TEST_TEXT,12);
+        assert_eq!(calls(&b,"focus_window"),7);
+    }
+
+    #[test]
+    fn set_text_stops_before_typing_when_anything_moves_after_selection() {
+        for (case,site) in ["deliver_char_target_handle_changed","deliver_char_focus_lost","deliver_char_popup",
+            "deliver_char_target_other_process","deliver_char_target_other_window","deliver_char_target_missing"].into_iter().enumerate() {
+            let mut b=Fake::scripted(vec![edit_box()]);
+            let i=b.inspected(Operation::SetText(FOCUS_TEST_TEXT.into()));
+            b.char_windows.set([focus_fixture(11),focus_fixture(12)]);
+            match case {
+                0=>b.char_script.push((3,focus_fixture(13))),
+                1=>b.move_focus_on_select.set(true),
+                2=>b.popup_on_select.set(true),
+                3=>b.char_script.push((3,FocusWindow{pid:8,..focus_fixture(12)})),
+                4=>b.char_script.push((3,FocusWindow{root:2,..focus_fixture(12)})),
+                _=>b.char_script.push((3,focus_fixture(0))),
+            }
+            assert_focus_delivery(&b,i,Delivery::Unknown,Some(site),"",12);
+            assert_eq!(calls(&b,"focus_window"),if case==1 || case==2 {2} else {3});
+        }
+    }
+
+    #[test]
+    fn set_text_stops_midway_when_the_target_or_foreground_moves() {
+        for case in 0..6 {
+            let mut b=Fake::scripted(vec![edit_box()]);
+            let i=b.inspected(Operation::SetText(FOCUS_TEST_TEXT.into()));
+            b.char_windows.set([focus_fixture(11),focus_fixture(12)]);
+            let mut site="deliver_char_target_changed_while_typing";
+            match case {
+                0=>b.char_script.push((6,focus_fixture(13))),
+                1=>b.char_script.push((6,FocusWindow{pid:8,..focus_fixture(12)})),
+                2=>b.char_script.push((6,FocusWindow{root:2,..focus_fixture(12)})),
+                3=>b.char_script.push((6,focus_fixture(0))),
+                4=>{b.char_front_script.push((6,false));site="deliver_char_front_lost_while_typing";}
+                _=>b.expire_focus_call.set(Some(6)),
+            }
+            assert_focus_delivery(&b,i,Delivery::Unknown,Some(site),"\u{52d5}\u{4f5c}",12);
+            assert_eq!(calls(&b,"focus_window"),6);
+        }
+    }
+
+    #[test]
+    fn set_text_notepad_document_stops_midway_when_the_target_moves() {
+        let edit=edit_box();
+        let doc=Reading{facts:Facts{kind:DOCUMENT,value:false,read_only:None,..edit.facts},..edit};
+        let mut b=Fake::scripted(vec![doc]);
+        let i=inspect_diagnosed(&b,NOTEPAD,&target(),Operation::SetText(FOCUS_TEST_TEXT.into()),
+            b.end(),&mut StopNote::at("test")).unwrap();
+        b.trace.borrow_mut().clear();
+        b.read_index.set(0);
+        b.char_script.push((6,focus_fixture(12)));
+        assert_focus_delivery(&b,i,Delivery::Unknown,Some("deliver_char_target_changed_while_typing"),"\u{52d5}\u{4f5c}",11);
+        assert_eq!(calls(&b,"focus_window"),6);
     }
 
     #[test]

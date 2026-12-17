@@ -21,7 +21,7 @@ use windows_sys::{
                 UIA_IsPasswordPropertyId, UIA_IsScrollItemPatternAvailablePropertyId,
                 UIA_IsValuePatternAvailablePropertyId, UIA_InvokePatternId, UIA_ScrollItemPatternId,
                 UIA_IsTextPatternAvailablePropertyId, UIA_NativeWindowHandlePropertyId,
-                UIA_HasKeyboardFocusPropertyId, UIA_IsKeyboardFocusablePropertyId, UIA_TextPatternId, UIA_ValueIsReadOnlyPropertyId, UIA_IsReadOnlyAttributeId,
+                UIA_ControlTypePropertyId, UIA_HasKeyboardFocusPropertyId, UIA_IsKeyboardFocusablePropertyId, UIA_TextPatternId, UIA_ValueIsReadOnlyPropertyId, UIA_IsReadOnlyAttributeId,
             },
             HiDpi::{DPI_AWARENESS_CONTEXT, GetThreadDpiAwarenessContext, SetThreadDpiAwarenessContext},
             Input::KeyboardAndMouse::IsWindowEnabled,
@@ -39,6 +39,7 @@ const AUTOMATION2: GUID = GUID::from_u128(0x34723aff_0c9d_49d0_9896_7ab52df8cd8a
 const INVOKE: GUID = GUID::from_u128(0xfb377fbe_8ea6_46d5_9c73_6499642d3059);
 const TEXT_PATTERN: GUID = GUID::from_u128(0x32eba289_3583_42c9_9c59_3b6d9a1e9b6a);
 const SCROLL_ITEM: GUID = GUID::from_u128(0xb488300f_d015_4f19_9c29_bb595e3645ef);
+const MAX_TEXT_FIELDS: usize = 256;
 
 type Raw = *mut c_void;
 type NoArgument = unsafe extern "system" fn(Raw) -> HRESULT;
@@ -465,8 +466,65 @@ impl Backend for NativeAction {
         self.set_element_focus(&e.element,end)
     }
 
-    fn has_focus(&self, e: &TextReady, end: Instant) -> Result<bool,Reason> {
-        self.element_has_focus(&e.element,end)
+    fn has_focus(&self, e: &TextReady, end: Instant) -> Result<Option<bool>,Reason> {
+        e.element.boolean(UIA_HasKeyboardFocusPropertyId,end)
+    }
+
+    fn focused(&self, ctx: &Context, end: Instant) -> Result<Option<Element>,Reason> {
+        time_left(end)?;
+        // IUIAutomation::GetFocusedElement slot 8. A successful null means no focus.
+        let get = method!(ctx.automation, 8, (Raw, *mut Raw) -> HRESULT);
+        let mut raw = null_mut();
+        check(unsafe { get(ctx.automation.raw(),&mut raw) },Reason::Unavailable)?;
+        Ok(NonNull::new(raw).map(|raw| Element(Interface(raw))))
+    }
+
+    fn text_element<'a>(&self, e: &'a TextReady) -> &'a Element { &e.element }
+
+    fn controlled(&self, e: &Element, end: Instant) -> Result<Vec<Element>,Reason> {
+        time_left(end)?;
+        // IUIAutomationElement::get_CurrentControllerFor slot 48. Null means no link.
+        let get = method!(e.0, 48, (Raw, *mut Raw) -> HRESULT);
+        let mut raw = null_mut();
+        check(unsafe { get(e.0.raw(),&mut raw) },Reason::Unavailable)?;
+        let Some(array) = NonNull::new(raw).map(Interface) else { return Ok(Vec::new()); };
+        time_left(end)?;
+        let length = method!(array, 3, (Raw, *mut i32) -> HRESULT);
+        let mut n = 0;
+        check(unsafe { length(array.raw(),&mut n) },Reason::Unavailable)?;
+        // A field linked to many parts is not a plain search box. Unproven: the caller stops.
+        if !(0..=4).contains(&n) { return Err(Reason::Unavailable); }
+        (0..n as usize).map(|i| Context::nth(&array,i,end)).collect()
+    }
+
+    fn text_fields(&self, ctx: &Context, hwnd: usize, end: Instant) -> Result<Vec<Element>,Reason> {
+        let root = ctx.root(hwnd,end)?;
+        let auto = &ctx.automation;
+        // IUIAutomation::CreatePropertyCondition slot 23, CreateOrCondition slot 28.
+        let property = method!(auto, 23, (Raw, i32, VARIANT, *mut Raw) -> HRESULT);
+        let kind = |id: i32| {
+            time_left(end)?;
+            let mut v = VARIANT::default();
+            v.Anonymous.Anonymous.vt = VT_I4;
+            v.Anonymous.Anonymous.Anonymous.lVal = id;
+            Interface::out(|out| unsafe { property(auto.raw(),UIA_ControlTypePropertyId,v,out) },Reason::Unavailable)
+        };
+        let (edit,combo) = (kind(EDIT)?,kind(COMBO_BOX)?);
+        time_left(end)?;
+        let either = method!(auto, 28, (Raw, Raw, Raw, *mut Raw) -> HRESULT);
+        let condition = Interface::out(|out| unsafe { either(auto.raw(),edit.raw(),combo.raw(),out) },Reason::Unavailable)?;
+        time_left(end)?;
+        // IUIAutomationElement::FindAll slot 6, TreeScope_Subtree = 7: the window element itself counts too.
+        let find = method!(root.0, 6, (Raw, i32, Raw, *mut Raw) -> HRESULT);
+        let array = Interface::out(|out| unsafe { find(root.0.raw(),7,condition.raw(),out) },Reason::Unavailable)?;
+        time_left(end)?;
+        let length = method!(array, 3, (Raw, *mut i32) -> HRESULT);
+        let mut n = 0;
+        check(unsafe { length(array.raw(),&mut n) },Reason::Unavailable)?;
+        let n = usize::try_from(n).map_err(|_| Reason::Unavailable)?;
+        // Too many fields to check in time: unproven, so the caller stops.
+        if n > MAX_TEXT_FIELDS { return Err(Reason::Unavailable); }
+        (0..n).map(|i| Context::nth(&array,i,end)).collect()
     }
 
     fn focusable(&self, e: &Element, end: Instant) -> Result<bool,Reason> {
@@ -614,7 +672,9 @@ mod tests {
     #[test]
     #[ignore = "guarded synthetic edit helper; no-op unless spawned by the parent test"]
     fn window_action_native_text_child_helper() {
-        if std::env::var(TEXT_HELPER).as_deref()!=Ok("1") { return; }
+        let mode = match std::env::var(TEXT_HELPER).as_deref() {
+            Ok("1")=>1, Ok("2")=>2, _=>return,
+        };
         let end=Instant::now()+Duration::from_secs(15);
         let module=unsafe {GetModuleHandleW(null())};
         assert!(!module.is_null());
@@ -628,8 +688,11 @@ mod tests {
         let edit=unsafe {CreateWindowExW(0,w!("EDIT"),w!("old synthetic draft"),
             WS_CHILD|WS_VISIBLE|WS_TABSTOP,16,16,260,28,root,EDIT_ID as *mut c_void,module,null())};
         assert!(!edit.is_null());
-        unsafe {ShowWindow(root,SW_SHOW); SetForegroundWindow(root); SetFocus(edit);}
-        println!("CHAR_READY {} {}",root as usize,edit as usize);
+        let other=unsafe {CreateWindowExW(0,w!("EDIT"),w!("untouched"),
+            WS_CHILD|WS_VISIBLE|WS_TABSTOP,16,56,260,28,root,509usize as *mut c_void,module,null())};
+        assert!(!other.is_null());
+        unsafe {ShowWindow(root,SW_SHOW); SetForegroundWindow(root); SetFocus(if mode==1 {edit} else {other});}
+        println!("CHAR_READY {} {} {}",root as usize,edit as usize,other as usize);
         std::io::stdout().flush().unwrap();
 
         let (tx,rx)=mpsc::sync_channel(1);
@@ -658,6 +721,12 @@ mod tests {
                     buffer.as_mut_ptr() as isize,SMTO_ABORTIFHUNG,250,&mut n)},0);
                 assert!(n<buffer.len());
                 println!("CHAR_VALUE {:?}",&buffer[..n]);
+                buffer.fill(0);
+                n=0;
+                assert_ne!(unsafe {SendMessageTimeoutW(other,WM_GETTEXT,buffer.len(),
+                    buffer.as_mut_ptr() as isize,SMTO_ABORTIFHUNG,250,&mut n)},0);
+                assert!(n<buffer.len());
+                println!("CHAR_OTHER {:?}",&buffer[..n]);
                 std::io::stdout().flush().unwrap();
                 return;
             }
@@ -676,7 +745,13 @@ mod tests {
 
     #[test]
     #[ignore = "creates only parent and child synthetic Win32 controls"]
-    fn window_action_native_chars_replace_only_checked_child_edit() {
+    fn window_action_native_chars_replace_only_checked_child_edit() { native_chars_from("1"); }
+
+    #[test]
+    #[ignore = "creates only parent and child synthetic Win32 controls"]
+    fn window_action_native_chars_follow_focus_from_another_child_edit() { native_chars_from("2"); }
+
+    fn native_chars_from(mode:&str) {
         let end=Instant::now()+Duration::from_secs(15);
         let stop=Arc::new(AtomicBool::new(false));
         let (tx,rx)=mpsc::sync_channel(1);
@@ -692,7 +767,7 @@ mod tests {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut child=TextChild(Command::new(std::env::current_exe().unwrap())
             .args([TEXT_TEST,"--exact","--ignored","--nocapture"])
-            .env(TEXT_HELPER,"1").creation_flags(CREATE_NO_WINDOW)
+            .env(TEXT_HELPER,mode).creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::piped()).stdout(Stdio::piped())
             .spawn().expect("spawn this test binary as the synthetic edit helper"));
         let stdout=child.0.stdout.take().unwrap();
@@ -704,7 +779,7 @@ mod tests {
         });
         let line=child_line(&rx,"CHAR_READY ",end);
         let handles=line.split_whitespace().map(|s|s.parse::<usize>().unwrap()).collect::<Vec<_>>();
-        let [root,edit]: [usize;2]=handles.try_into().unwrap();
+        let [root,edit,other]: [usize;3]=handles.try_into().unwrap();
         let pid=child.0.id();
         let ctx=Context::new(end).unwrap();
         let element=ctx.root(edit,end).expect("synthetic child edit");
@@ -712,15 +787,29 @@ mod tests {
         assert_eq!(a.kind(&element,end),Ok(EDIT));
         let ready=a.ready_text(element,end).unwrap_or_else(|r|panic!("synthetic Edit TextPattern: {r:?}"));
         let target=checked_char_target(&a,root,pid,end).expect("checked synthetic focus");
-        assert_eq!(target,edit);
         assert_eq!(a.front(root),Ok(true),"synthetic child must be foreground");
+        assert_eq!(target,if mode=="1" {edit} else {other});
+        // The real interface slots used for combo boxes: focus is readable, and a plain Edit links to nothing.
+        let focused=a.focused(&ctx,end).unwrap().expect("synthetic focused element");
+        let expected=ctx.root(target,end).unwrap();
+        assert_eq!(a.same_element(&ctx,&focused,&expected,end),Ok(true));
+        assert!(a.controlled(a.text_element(&ready),end).unwrap().is_empty());
+        // Both synthetic Edit children are found, the approved one among them.
+        let fields=a.text_fields(&ctx,root,end).unwrap();
+        assert_eq!(fields.len(),2);
+        // The search includes its own starting element: an Edit window finds itself.
+        let own=a.text_fields(&ctx,edit,end).unwrap();
+        assert_eq!(own.len(),1);
+        assert_eq!(a.same_element(&ctx,&own[0],&ctx.root(edit,end).unwrap(),end),Ok(true));
+        assert_eq!(fields.iter().filter(|f| a.same_element(&ctx,f,a.text_element(&ready),end)==Ok(true)).count(),1);
         let mut note=StopNote::at("test");
-        send_chars(&a,&ready,CharTarget{root,pid,candidate:target,document:false},FIXTURE_TEXT,end,&mut note)
+        send_chars(&a,&ctx,&ready,CharTarget{root,pid,candidate:target,document:false,combo:false},FIXTURE_TEXT,end,&mut note)
             .unwrap_or_else(|r|panic!("synthetic child stopped at {}: {r:?}",note.site));
 
         writeln!(child.0.stdin.as_mut().unwrap(),"read").unwrap();
         let value=child_line(&rx,"CHAR_VALUE ",end);
         assert_eq!(value,format!("{:?}",FIXTURE_TEXT.encode_utf16().collect::<Vec<_>>()));
+        assert_eq!(child_line(&rx,"CHAR_OTHER ",end),format!("{:?}","untouched".encode_utf16().collect::<Vec<_>>()));
         assert_eq!(OWN_EDIT_CHANGED.load(Ordering::SeqCst),unchanged);
         drop(fixture);
     }
@@ -742,8 +831,12 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             self.stop.store(true,Ordering::Release);
-            // Don't block unwinding on an OS call. A responsive worker removes
-            // its own windows immediately; its own deadline also ends the pump.
+            // Wait briefly: the next fixture registers the same window class.
+            // Never block unwinding on an OS call; the worker has its own deadline.
+            let until=Instant::now()+Duration::from_secs(2);
+            while self.worker.as_ref().is_some_and(|h|!h.is_finished()) && Instant::now()<until {
+                thread::sleep(Duration::from_millis(5));
+            }
             if self.worker.as_ref().is_some_and(|h|h.is_finished()) {
                 let _ = self.worker.take().unwrap().join();
             }

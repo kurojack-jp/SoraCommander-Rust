@@ -224,7 +224,7 @@ fn capture_picture<B: CaptureBackend>(
         let allowed = check(first.state.hwnd).map_err(|_| CaptureError::Unavailable)?;
         metadata["can_operate"] = json!(allowed);
         metadata["operate"] = json!(if allowed {
-            "Valid for one request within 120 seconds. x and y are pixels of this picture, from its top left corner."
+            "Valid for one request within 120 seconds. x and y are pixels of this picture, from its top left corner. Before you request, tell the Owner what you expect to see afterward."
         } else {
             "Another window of the application is open. Do not operate. Ask the Owner."
         });
@@ -695,6 +695,7 @@ mod tests {
             assert_eq!(image.metadata["can_operate"],allowed);
             assert_eq!(picture.is_some(),allowed);
             assert!(image.metadata["operate"].as_str().unwrap().contains(if allowed {"120 seconds"} else {"Ask the Owner"}));
+            assert_eq!(image.metadata["operate"].as_str().unwrap().contains("tell the Owner what you expect to see"),allowed);
         }
         let fake = Fake::new(vec![Ok(frame(state())),Ok(frame(state()))]);
         assert!(matches!(capture_picture(&fake,APP,Some(|_| Err(CaptureError::WindowChanged))),Err(CaptureError::Unavailable)));
