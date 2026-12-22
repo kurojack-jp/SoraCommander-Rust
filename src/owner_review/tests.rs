@@ -436,6 +436,43 @@ fn command_text_display_failure_reports_only_its_step() {
 }
 
 #[test]
+fn timed_keep_open_records_only_called_callbacks_in_original_order() {
+    let watch = SessionWatch::ready_for_test(7);
+    let binding = ReviewBinding::new(watch.snapshot().unwrap()).expect("synthetic review binding");
+    let shutdown = ReviewShutdown::default();
+    let clock = Cell::new(Instant::now());
+    let calls = std::cell::RefCell::new(Vec::new());
+    let ms = Duration::from_millis;
+
+    for (owner_delay, active_delay, owner_ok, claim_ok, active_ok, shutdown_now, expected, trace) in [
+        (32, 0, true, true, true, false, true, &["owner", "claim", "active"][..]),
+        (0, 45, true, true, true, false, true, &["owner", "claim", "active"][..]),
+        (10, 99, false, true, true, false, false, &["owner"][..]),
+        (5, 99, true, false, true, false, false, &["owner", "claim"][..]),
+        (0, 17, true, true, false, false, false, &["owner", "claim", "active"][..]),
+        (99, 99, true, true, true, true, false, &[][..]),
+    ] {
+        if shutdown_now { shutdown.request(); }
+        let duration_callback = |label, delay, result| {
+            calls.borrow_mut().push(label);
+            clock.set(clock.get() + ms(delay));
+            result
+        };
+        assert_eq!(timed_keep_open(&shutdown, &binding,
+            &|| duration_callback("owner", owner_delay, owner_ok),
+            || duration_callback("claim", 6, claim_ok),
+            || duration_callback("active", active_delay, active_ok), || clock.get()), expected);
+        assert_eq!(&calls.take(), trace);
+        // Keep the prior sample in TLS deliberately: the next invocation must reset it.
+        assert_eq!(PRESENCE_CHECKS.get(), PresenceChecks {
+            owner: ms(if trace.contains(&"owner") { owner_delay } else { 0 }),
+            active: ms(if trace.contains(&"active") { active_delay } else { 0 }),
+        });
+    }
+    PRESENCE_CHECKS.take();
+}
+
+#[test]
 fn command_worker_reports_display_unless_keep_open_invalidates() {
     const MARKER: &str = "SYNTHETIC_COMMAND_WORKER_MARKER";
     for revoked in [false, true] {

@@ -22,11 +22,12 @@ fn ticket(id: &str, issued: u64) -> Value {
             "summary_codes": {"ACCEPTED":"ACKNOWLEDGED", "RUNNING":"IN_PROGRESS",
                               "COMPLETED":"ANSWER_READY", "BLOCKED":"UNABLE_TO_COMPLETE"},
             "completed_artifact": {
-                "name": ARTIFACT, "delivery": "INLINE_ONLY",
-                "shape": {"name": ARTIFACT,
-                          "result": {"item": "<string>", "quantity": "<integer>"},
-                          "evidence": {"item": "<line number>", "quantity": "<line number>"}}
+                "name": ARTIFACT,
+                "result": {"item": "<string>", "quantity": "<integer>"},
+                "evidence": {"item": "<integer: line number counted from 1>",
+                             "quantity": "<integer: line number counted from 1>"}
             },
+            "completed_artifact_delivery": "INLINE_ONLY",
             "non_completed_artifacts": []
         }
     })
@@ -163,8 +164,71 @@ mod tests {
         assert_eq!(original["job_id"], ID);
         assert_eq!(original["input"]["lines"], json!(LINES));
         assert_eq!(original["deadline_unix_s"], NOW + LEASE_SECONDS);
-        assert_eq!(original["response_contract"]["completed_artifact"]["delivery"], "INLINE_ONLY");
+        let contract = &original["response_contract"];
+        let artifact = &contract["completed_artifact"];
+        assert_eq!(contract["completed_artifact_delivery"], "INLINE_ONLY");
+        assert!(keys(artifact, &["name", "result", "evidence"]));
+        assert_eq!(artifact["evidence"]["item"], "<integer: line number counted from 1>");
+        assert_eq!(artifact["evidence"]["quantity"], "<integer: line number counted from 1>");
+        assert_eq!(contract, &json!({
+            "keys": ["version", "job_id", "updated_unix_s", "status", "summary", "artifacts"],
+            "summary_codes": {"ACCEPTED":"ACKNOWLEDGED", "RUNNING":"IN_PROGRESS",
+                              "COMPLETED":"ANSWER_READY", "BLOCKED":"UNABLE_TO_COMPLETE"},
+            "completed_artifact": {
+                "name": ARTIFACT,
+                "result": {"item": "<string>", "quantity": "<integer>"},
+                "evidence": {"item": "<integer: line number counted from 1>",
+                             "quantity": "<integer: line number counted from 1>"}
+            },
+            "completed_artifact_delivery": "INLINE_ONLY",
+            "non_completed_artifacts": []
+        }));
         assert_eq!(evaluate(json!({"op":"issue","job_id":ID,"now_unix_s":NOW,"path":"real.txt"}))["reason"], "INVALID_INPUT");
+    }
+
+    #[test]
+    fn copying_the_ticket_artifact_example_matches_the_checker() {
+        let original = issue();
+        let mut artifact = original["response_contract"]["completed_artifact"].clone();
+        artifact["result"]["item"] = json!("cedar");
+        artifact["result"]["quantity"] = json!(7);
+        artifact["evidence"]["item"] = json!(1);
+        artifact["evidence"]["quantity"] = json!(2);
+        let mut response = done();
+        response["artifacts"][0] = artifact;
+        assert_eq!(check(&original, &response, NOW + 1),
+                   status("COMPLETED", "SYNTHETIC_EVIDENCE_MATCHED"));
+    }
+
+    #[test]
+    fn extra_delivery_and_non_one_based_integer_evidence_still_fail() {
+        let mut extra_key = done();
+        extra_key["artifacts"][0]["delivery"] = json!("INLINE_ONLY");
+        let mut strings = done();
+        strings["artifacts"][0]["evidence"] = json!({"item":"1","quantity":"2"});
+        let mut zero_based = done();
+        zero_based["artifacts"][0]["evidence"] = json!({"item":0,"quantity":1});
+        for response in [extra_key, strings, zero_based] {
+            assert_eq!(observe(response, 1), blocked("EVIDENCE_MISMATCH"));
+        }
+    }
+
+    #[test]
+    fn legacy_ticket_example_is_invalid_even_with_a_valid_answer() {
+        let mut legacy = issue();
+        legacy["response_contract"] = json!({
+            "keys": ["version", "job_id", "updated_unix_s", "status", "summary", "artifacts"],
+            "summary_codes": {"ACCEPTED":"ACKNOWLEDGED", "RUNNING":"IN_PROGRESS",
+                              "COMPLETED":"ANSWER_READY", "BLOCKED":"UNABLE_TO_COMPLETE"},
+            "completed_artifact": {
+                "name": ARTIFACT, "delivery": "INLINE_ONLY",
+                "shape": {"name": ARTIFACT,
+                          "result": {"item": "<string>", "quantity": "<integer>"},
+                          "evidence": {"item": "<line number>", "quantity": "<line number>"}}
+            },
+            "non_completed_artifacts": []
+        });
+        assert_eq!(check(&legacy, &done(), NOW + 1), blocked("INVALID_TICKET"));
     }
 
     #[test]

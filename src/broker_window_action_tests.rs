@@ -82,6 +82,48 @@ fn window_action_plan_checks_shape_and_correlation_including_its_own_timeout() {
 }
 
 #[test]
+fn window_action_receipt_wire_is_closed_and_status_only() {
+    let plan = WindowActionPlan::new(WindowAction::Status, ID.into(),
+        json!({"action_id":ID}).as_object().unwrap().clone()).unwrap();
+    let frame = |result: Value| super::super::encode_frame(
+        &json!({"v":super::super::VERSION,"action":"window_action_status","call_id":ID,"result":result}),
+        super::super::MAX_REPLY).unwrap();
+    let good = json!({"status":"RECORDED","action_id":ID,"recorded_status":"SENT",
+        "observed_at_utc":1_795_000_000_u64,"source":"RECEIPT","origin_verified":false,
+        "required_action":"REPORT_AND_WAIT","auto_retry":false});
+    assert_eq!(plan.finish(&frame(good.clone())).unwrap(), good);
+    assert!(!WindowAction::Request.validates_reply(&good, Some(ID)));
+
+    let mut with_reason = good.clone();
+    with_reason["recorded_status"] = json!("TIMED_OUT");
+    with_reason["recorded_reason"] = json!("CLOSED");
+    assert_eq!(plan.finish(&frame(with_reason.clone())).unwrap(), with_reason);
+    for (key, value) in [("action_id",json!("b".repeat(32))), ("text",json!("synthetic")),
+        ("observed_at_utc",json!(-1)), ("observed_at_utc",json!(1.5)), ("observed_at_utc",json!(253_402_300_800_u64)),
+        ("recorded_status",json!("REFUSED")), ("recorded_reason",json!("SOURCE_PRIVATE")),
+        ("recorded_reason",Value::Null), ("source",json!("LIVE")), ("origin_verified",json!(true)),
+        ("required_action",json!("TAKE_NEW_PICTURE")), ("auto_retry",json!(true)), ("receipt",json!("NOT_FOUND"))] {
+        let mut bad = good.clone();
+        bad[key] = value;
+        assert_eq!(plan.finish(&frame(bad)), Err(ExchangeError::Unconfirmed));
+    }
+    for key in good.as_object().unwrap().keys() {
+        let mut bad = good.clone();
+        bad.as_object_mut().unwrap().remove(key);
+        assert_eq!(plan.finish(&frame(bad)), Err(ExchangeError::Unconfirmed));
+    }
+    assert_eq!(plan.finish(&frame(final_reply(ID,"UNKNOWN"))).unwrap(), final_reply(ID,"UNKNOWN"));
+    for outcome in ["NOT_FOUND","UNAVAILABLE","OTHER"] {
+        let mut miss = final_reply(ID,"UNKNOWN");
+        miss["receipt"] = json!(outcome);
+        let got = plan.finish(&frame(miss.clone()));
+        if outcome == "OTHER" { assert_eq!(got, Err(ExchangeError::Unconfirmed)); }
+        else { assert_eq!(got.unwrap(), miss); }
+        assert!(!WindowAction::Request.validates_reply(&miss, Some(ID)));
+    }
+}
+
+#[test]
 fn window_action_capture_fields_round_trip_using_original_pixels() {
     use crate::{screen_capture::ActionPicture,window_action::{physical_point,picture_patch}};
     for (w,h,out,point,inset) in [(136,120,[136,120],[70,60],0),(2500,300,[2048,245],[2047,244],0),

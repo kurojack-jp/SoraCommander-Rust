@@ -44,6 +44,7 @@ pub use window_action::run_text_field_probe;
 pub mod window_action_feedback;
 pub mod recover_request;
 pub mod command_receipts;
+mod window_action_receipts;
 pub mod hermes_handoff;
 pub mod launch_ledger;
 mod output_archive;

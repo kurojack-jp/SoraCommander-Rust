@@ -1,7 +1,7 @@
 //! Closed wire contract for the Broker's window-action pilot.
 use super::{ExchangeError, InvalidCall, MAX_REPLY, MAX_REQUEST, VERSION, decode_frame, lower_hex_id, request_frame, write_canonical};
 use crate::{broker_link::OwnerEvidence, screen_capture::{Rect, WindowState},
-    window_action::{Direction, Operation, Patch, Reason, Target}};
+    window_action::{Direction, Operation, Patch, Reason, Target}, window_action_receipts as receipts};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -58,7 +58,21 @@ impl WindowAction {
         match status {
             "PENDING" => r.len() == keys,
             "SENT" => r.len() == keys+1 && next == Some("TAKE_NEW_PICTURE"),
-            "DENIED" | "OUTCOME_UNKNOWN" | "UNKNOWN" => r.len() == keys+1 && next == Some("REPORT_AND_WAIT"),
+            "DENIED" | "OUTCOME_UNKNOWN" => r.len() == keys+1 && next == Some("REPORT_AND_WAIT"),
+            "UNKNOWN" => next == Some("REPORT_AND_WAIT") && (r.len() == keys+1
+                || (self == Self::Status && r.len() == keys+2 &&
+                    matches!(r.get("receipt").and_then(Value::as_str), Some("NOT_FOUND"|"UNAVAILABLE")))),
+            "RECORDED" => self == Self::Status && next == Some("REPORT_AND_WAIT") &&
+                r.get("recorded_status").and_then(Value::as_str).and_then(receipts::Status::parse).is_some() &&
+                r.get("observed_at_utc").and_then(Value::as_u64)
+                    .is_some_and(|timestamp| timestamp <= crate::command_receipts::MAX_TIMESTAMP) &&
+                r.get("source").and_then(Value::as_str) == Some("RECEIPT") &&
+                r.get("origin_verified").and_then(Value::as_bool) == Some(false) &&
+                match r.get("recorded_reason") {
+                    None => r.len() == keys+5,
+                    Some(reason) => r.len() == keys+6 &&
+                        reason.as_str().and_then(receipts::Reason::parse).is_some(),
+                },
             "TIMED_OUT" => r.len() == keys+2 && matches!(why,Some("EXPIRED"|"CLOSED"))
                 && next == Some("REPORT_AND_WAIT"),
             "NOT_STARTED" => r.len() == keys+2 &&

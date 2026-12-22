@@ -67,6 +67,18 @@ impl OwnerLease {
         Ok(lease)
     }
 
+    /// Serializes only the window-action receipt leaf across this user's logons.
+    pub(crate) fn acquire_window_action_receipts(owner: &OwnerEvidence) -> Result<Self, LeaseError> {
+        verify(owner)?;
+        let digest = hex_digest(&Sha256::digest(owner.sid.as_bytes()));
+        let lease = Self::create(&format!(r"Global\SoraCommanderRust.WindowActionReceipts.v1.{digest}"), &owner.sid)?;
+        if let Err(error) = verify(owner) {
+            lease.release()?;
+            return Err(error);
+        }
+        Ok(lease)
+    }
+
     pub(crate) fn acquire_startup_log(owner: &OwnerEvidence) -> Result<Self, LeaseError> {
         verify(owner)?;
         // One log under the same user's profile across Windows sessions. Separate

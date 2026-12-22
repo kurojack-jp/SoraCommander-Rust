@@ -5,6 +5,7 @@ use crate::{
     broker_wire::{InvalidCall, window_action as wire},
     owner_review::{DialogSlot, FileApproval, FileReview, OwnerReview, WindowActionProposal, write_diagnostic},
     window_action::{self, Delivery, Inspection, Operation, Preview, Reason, ReviewEvidence, StopNote, StopProgress, Target},
+    window_action_receipts::{self as receipts, WindowIngress},
 };
 use serde_json::{Map, Value};
 use std::{
@@ -124,6 +125,7 @@ trait Driver: Send + Sync + 'static {
     type Inspected;
     fn now(&self) -> Instant { Instant::now() }
     fn diagnostic(&self,line:impl std::fmt::Display) { write_diagnostic(line); }
+    fn receipt_ingress(&self) -> Option<&WindowIngress> { None }
     fn terminal(&self,_:&str,_:&str,_:Option<&str>,_:&'static str,_:crate::window_action_log::DebugTiming) {}
     fn inspect(&self, app:&str, target:&Target, op:Operation,end:Instant,stop:&mut StopNote) -> Result<Self::Inspected,Reason>;
     fn review_evidence(&self,_:&Self::Inspected)->Option<ReviewEvidence> {None}
@@ -133,13 +135,34 @@ trait Driver: Send + Sync + 'static {
     fn deliver(&self, item:Self::Inspected, end:Instant, issue:impl FnOnce()->bool,stop:&mut StopNote)->Delivery;
 }
 
-struct Native { log:Option<crate::window_action_log::Sink> }
+fn submit_receipt(ingress: Option<&WindowIngress>, id: &str, status: &str, reason: Option<&str>) {
+    if let Some(ingress) = ingress {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let Some(status) = receipts::Status::parse(status) else { return; };
+            let reason = match reason {
+                Some(raw) => match receipts::Reason::parse(raw) {
+                    Some(reason) => Some(reason),
+                    None => return,
+                },
+                None => None,
+            };
+            ingress.submit_window(id, status, reason);
+        }));
+    }
+}
+
+struct Native {
+    log: Option<crate::window_action_log::Sink>,
+    receipts: Option<WindowIngress>,
+}
 impl Driver for Native {
     type Inspected=Inspection<OwnedHandle>;
+    fn receipt_ingress(&self) -> Option<&WindowIngress> { self.receipts.as_ref() }
     fn terminal(&self,id:&str,status:&str,reason:Option<&str>,site:&'static str,
         timing:crate::window_action_log::DebugTiming,
     ) {
         if let Some(log) = &self.log { log.terminal(id,status,reason,site,timing); }
+        submit_receipt(self.receipt_ingress(), id, status, reason);
     }
     fn inspect(&self,app:&str,target:&Target,op:Operation,end:Instant,stop:&mut StopNote)->Result<Self::Inspected,Reason> {
         window_action::inspect_target(app,target,op,end,stop)
@@ -162,9 +185,9 @@ impl Driver for Native {
 pub(super) struct Pilot(Arc<Actions<Native>>);
 impl Pilot {
     pub(super) fn new(app:String,owner:OwnerEvidence,review:Arc<OwnerReview>,
-        log:Option<crate::window_action_log::Sink>,
+        log:Option<crate::window_action_log::Sink>, receipts:Option<WindowIngress>,
     )->Self {
-        Self(Arc::new(Actions {app,owner,review, state:Mutex::default(),wake:Condvar::new(),driver:Native{log}}))
+        Self(Arc::new(Actions {app,owner,review, state:Mutex::default(),wake:Condvar::new(),driver:Native{log,receipts}}))
     }
     pub(super) fn request(&self,args:&Map<String,Value>,host:Option<Host>)->Result<Value,()> {
         self.0.request(args,host)
@@ -272,12 +295,28 @@ impl<D:Driver> Actions<D> {
 
     fn status(&self,id:&str,wait:Duration)->Result<Value,()> {
         let until=Instant::now()+wait;
+        let mut recovered = None;
         let mut state=self.state.lock().map_err(|_|())?;
         loop {
             let stopping=state.stopping;
             let now=self.driver.now();
             if state.recheck.as_ref().is_some_and(|recheck| now>=recheck.until) {state.recheck=None;}
-            let Some(r)=state.records.get_mut(id) else {return Ok(wire::final_reply(id,"UNKNOWN"));};
+            let Some(r)=state.records.get_mut(id) else {
+                if let Some(reply) = recovered { return Ok(reply); }
+                let mut reply = wire::final_reply(id, "UNKNOWN");
+                let Some(ingress) = self.driver.receipt_ingress() else { return Ok(reply); };
+                // A status-only read must not hold up admission or finalization.
+                drop(state);
+                match ingress.lookup(id) {
+                    Ok(Some(receipt)) => reply = receipt.reply(),
+                    Ok(None) => reply["receipt"] = serde_json::json!("NOT_FOUND"),
+                    Err(()) => reply["receipt"] = serde_json::json!("UNAVAILABLE"),
+                }
+                recovered = Some(reply);
+                // If the ID was admitted while reading, the live record wins.
+                state = self.state.lock().map_err(|_| ())?;
+                continue;
+            };
             r.expire(id,now,&self.driver);
             let real_left=until.saturating_duration_since(Instant::now());
             if r.final_reply.is_some() || stopping || real_left.is_zero() {

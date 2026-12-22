@@ -24,6 +24,7 @@ use crate::{
     session_journal::{JournalError, SessionJournal},
     windows_broker_identity::local_owner_evidence,
     windows_broker_pipe::broker_pipe_present,
+    window_action_receipts::WindowWorker,
 };
 
 pub(super) struct Native {
@@ -35,6 +36,12 @@ impl Native {
     pub(super) fn new(receipts_enabled: bool) -> Self {
         Self { receipts_enabled, receipt_storage: None }
     }
+
+    fn take_receipt_storage(&mut self, window_app: Option<&str>) -> (Option<PathBuf>, Option<PathBuf>) {
+        let command = self.receipt_storage.take();
+        let window = command.as_ref().filter(|_| window_app.is_some()).cloned();
+        (command, window)
+    }
 }
 
 pub(super) struct NativeServer {
@@ -43,6 +50,7 @@ pub(super) struct NativeServer {
     _journal: JournalDrain,
     _window_log: Option<crate::window_action_log::Worker>,
     receipts: Option<ReceiptWorker>,
+    window_receipts: Option<WindowWorker>,
 }
 
 impl Startup for Native {
@@ -159,9 +167,17 @@ impl Startup for Native {
                 }
             }
         } else { (None,None) };
-        let (receipts, ingress) = match self.receipt_storage.take() {
+        let (receipt_storage, window_storage) = self.take_receipt_storage(window_app.as_deref());
+        let (receipts, ingress) = match receipt_storage {
             Some(storage) => {
                 let (worker, ingress) = ReceiptWorker::start(storage, owner.clone());
+                (Some(worker), Some(ingress))
+            }
+            None => (None, None),
+        };
+        let (window_receipts, window_ingress) = match window_storage {
+            Some(storage) => {
+                let (worker, ingress) = WindowWorker::start_window(storage, owner.clone());
                 (Some(worker), Some(ingress))
             }
             None => (None, None),
@@ -191,21 +207,28 @@ impl Startup for Native {
             if environment.source_review_pilot {
                 service.enable_source_review();
             }
-            if let Some(app)=window_app { service.enable_window_action(app,window_owner,window_log_sink); }
+            if let Some(app)=window_app { service.enable_window_action(app,window_owner,window_log_sink,window_ingress); }
             if let Some(python) = interactive {
                 service.enable_interactive(python);
             }
             Ok(service)
         })?;
-        Ok((NativeServer { broker, _journal: drain, _window_log: window_log, receipts }, pilot_enabled))
+        Ok((NativeServer { broker, _journal: drain, _window_log: window_log, receipts, window_receipts }, pilot_enabled))
     }
 
     fn shutdown(&mut self, mut server: NativeServer) -> Result<(), ServerError> {
         let result = server.broker.shutdown();
+        // Start the window deadline only after the window pilot has stopped.
+        // The existing command-receipt stop keeps its own deadline and order.
+        if let Some(receipts) = &server.window_receipts { receipts.close_window(); }
         if let Some(receipts) = server.receipts.take() {
             let unsaved = receipts.stop();
             // Keep the launcher’s fixed private stdout transcript unchanged.
             crate::owner_review::write_diagnostic(format_args!("[INFO] Command receipts not saved: {unsaved}."));
+        }
+        if let Some(window_worker) = server.window_receipts.take() {
+            let unsaved = window_worker.stop();
+            crate::owner_review::write_diagnostic(format_args!("[INFO] Window action receipts not saved: {unsaved}."));
         }
         result
     }
@@ -228,6 +251,27 @@ fn command_receipt_storage_requires_exact_opt_in_and_seal() {
         let native = Native::new(env.unified_receipts);
         assert_eq!(native.receipts_enabled, on);
         assert!(native.receipt_storage.is_none());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn window_action_receipt_storage_needs_unified_opt_in_seal_and_enabled_window() {
+    use std::ffi::OsStr;
+    let synthetic = PathBuf::from("synthetic-owner-storage");
+    for (value, sealed, expected_command) in [(None,true,false),(Some("1"),false,false),
+        (Some("1 "),true,false),(Some("1"),true,true)] {
+        for app in [None, Some("Synthetic.App_0123456789abc")] {
+            let mut env = Environment::default();
+            env.configure_unified_receipts(value.map(OsStr::new), sealed);
+            let mut native = Native::new(env.unified_receipts);
+            // Stub out the result of successful directory validation. No filesystem I/O.
+            native.receipt_storage = native.receipts_enabled.then(|| synthetic.clone());
+            let (command, window) = native.take_receipt_storage(app);
+            assert_eq!(command.as_ref(), expected_command.then_some(&synthetic));
+            assert_eq!(window.as_ref(), (expected_command && app.is_some()).then_some(&synthetic));
+            assert!(native.receipt_storage.is_none());
+        }
     }
 }
 

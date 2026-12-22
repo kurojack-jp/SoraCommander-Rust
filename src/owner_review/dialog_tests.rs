@@ -269,6 +269,59 @@ fn stale_or_revoked_presence_cannot_be_renewed() {
     assert!(!presence.renew(next, next));
 }
 
+#[test]
+fn presence_timing_distinguishes_late_wake_slow_callbacks_and_shared_pause() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let ms = Duration::from_millis;
+    let measure = |began, ended, owner, active| PresencePoll::measure(
+        at(75), at(began), at(ended), start, PresenceChecks { owner: ms(owner), active: ms(active) });
+    let normal = measure(75, 80, 2, 1);
+    assert_eq!(normal, PresencePoll { late: ms(0), check: ms(5), owner: ms(2), active: ms(1), age: ms(80) });
+    let early = measure(74, 79, 2, 1);
+    assert_eq!(early, PresencePoll { age: ms(79), ..normal });
+    let late = measure(105, 110, 2, 1);
+    assert_eq!(late, PresencePoll { late: ms(30), age: ms(110), ..normal });
+    let slow = measure(75, 160, 82, 1);
+    assert_eq!(slow, PresencePoll { check: ms(85), owner: ms(82), age: ms(160), ..normal });
+    let shared_pause = measure(170, 175, 2, 1);
+    assert_eq!(shared_pause, PresencePoll { late: ms(95), age: ms(175), ..normal });
+
+    let gaps = UiLoopGaps::default();
+    gaps.observe(None, start);
+    gaps.observe(Some(start), at(20));
+    gaps.observe(Some(at(20)), at(55));
+    gaps.confirmed();
+    gaps.observe(Some(at(55)), at(75));
+    assert_eq!(gaps.since_confirmed_ms.load(Ordering::Relaxed), 20);
+    assert_eq!(gaps.all_ms.load(Ordering::Relaxed), 35);
+    // An interval ending on the last iteration is still recorded.
+    gaps.observe(Some(at(75)), at(174));
+    assert_eq!(gaps.since_confirmed_ms.load(Ordering::Relaxed), 99);
+    assert_eq!(gaps.all_ms.load(Ordering::Relaxed), 99);
+    gaps.confirmed();
+    assert_eq!(gaps.since_confirmed_ms.load(Ordering::Relaxed), 0);
+    assert_eq!(gaps.all_ms.load(Ordering::Relaxed), 99);
+}
+
+#[test]
+fn presence_diagnostics_match_fixed_lines_and_include_final_failed_poll() {
+    let first = PresencePoll { late: Duration::from_micros(2900), check: Duration::from_millis(7),
+        owner: Duration::from_millis(3), active: Duration::from_millis(4), age: Duration::from_millis(84) };
+    let failed = PresencePoll { late: Duration::from_millis(8), check: Duration::from_micros(82_999),
+        owner: Duration::from_millis(80), active: Duration::from_millis(2), age: Duration::from_millis(165) };
+    let mut summary = PresenceSummary::default();
+    summary.record(first);
+    summary.record(failed);
+    summary.ui_gap_ms = 97;
+    assert_eq!(ReviewDiagnostic::PresencePoll { timing: failed, ui_gap_ms: 88 }.to_string(),
+        "[DIAG] review invalidated step=ui_presence_poll late_ms=8 check_ms=82 owner_ms=80 active_ms=2 age_ms=165 ui_gap_ms=88");
+    assert_eq!(summary.to_string(),
+        "[DIAG] review presence polls=2 late_max_ms=8 check_max_ms=82 owner_max_ms=80 active_max_ms=4 age_max_ms=165 ui_gap_max_ms=97");
+    assert_eq!(Duration::from_millis(u64::from(POLL_MS)), Duration::from_millis(75));
+    assert_eq!(MAX_CHECK_AGE, Duration::from_millis(150));
+}
+
 fn control_text(hwnd: HWND) -> String {
     // SAFETY: query a live window or child from the owning thread.
     let length = unsafe { GetWindowTextLengthW(hwnd) };
@@ -1265,6 +1318,115 @@ mod stage_two {
         assert!(window.state.answer.get().is_none());
     }
 
+    #[test]
+    #[ignore = "uses only a hidden synthetic edit review and an offscreen memory DC; never approves a review"]
+    fn hidden_file_edit_body_has_an_orange_focus_glow_outside_the_edit_only() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::EN_CHANGE;
+        let now = Instant::now();
+        let clock = Arc::new(Mutex::new(ReviewClock::new(now)));
+        let display = DisplayText::file(&FileProposal::Edit { path: r"C:\Synthetic\Target.txt".into(),
+            old_sha256: "1".repeat(64), new_sha256: "2".repeat(64), diff: "+synthetic\n".repeat(100) },
+            Language::En).unwrap();
+        let input = WindowInput { review_id: "synthetic-id", display: &display, review_clock: &clock };
+        let mut frame = RECT::default();
+        // SAFETY: the output rectangle is writable and the style matches our synthetic hidden window.
+        assert_ne!(unsafe { AdjustWindowRectEx(&mut frame, WINDOW_STYLE, 0, 0) }, 0);
+        let work = RECT { right: 1920.max(2 * (BANDED_CLIENT_WIDTH + rect_size(frame).0 + PAD)),
+            bottom: 1080, ..Default::default() };
+        let window = Window::build_in(&input, test_presence(now), Some(work)).expect("hidden native edit review");
+        let hwnd = window.state.window.get();
+        let theme = window.theme();
+        let layout = theme.layout.get().unwrap();
+        assert!(layout.band.is_some(), "synthetic work area should fit the band");
+        assert_eq!(theme.body.get(), window.body);
+        assert!(!window.body.is_null());
+        let body = layout.body.unwrap();
+        let mut client = RECT::default();
+        let mut origin = POINT::default();
+        // SAFETY: query only the test thread's own live hidden HWND; both outputs are writable.
+        unsafe {
+            assert_eq!(IsWindowVisible(hwnd), 0);
+            assert_ne!(GetClientRect(hwnd, &mut client), 0);
+            assert_ne!(ClientToScreen(hwnd, &mut origin), 0);
+        }
+
+        let bands = body_focus_bands(body);
+        let coords = |r: RECT| [r.left, r.top, r.right, r.bottom];
+        assert_eq!(bands.map(coords), [
+            [body.left - 4, body.top - 4, body.right + 4, body.top],
+            [body.left - 4, body.bottom, body.right + 4, body.bottom + 4],
+            [body.left - 4, body.top, body.left, body.bottom],
+            [body.right, body.top, body.right + 4, body.bottom],
+        ]);
+        let children = command_probe_children(hwnd, theme, origin);
+        assert_eq!(children.iter().filter(|child| child.hwnd == window.body).count(), 1);
+        for child in children {
+            if child.hwnd == window.body {
+                assert_eq!(coords(child.bounds), coords(body));
+            } else {
+                assert!(bands.iter().all(|&band| !intersects(band, child.bounds)),
+                    "glow band touches another {} child at {:?}", child.class, coords(child.bounds));
+            }
+        }
+
+        let scene = MemoryDc::new(hwnd, client.right, client.bottom);
+        let x = body.left;
+        let y = body.top + (body.bottom - body.top) / 2;
+        let sentinel = color(0x12E64C);
+        assert!(theme.ui_session.is_some(), "native test needs GDI+ as well as the fallback");
+        assert!(!theme.body_focus.get());
+        for session in [theme.ui_session.as_ref(), None] {
+            for focused in [false, true] {
+                theme.body_focus.set(focused);
+                assert!(flat_fill(scene.dc, client, sentinel));
+                // Clip each pass like the real update region. A full-parent
+                // paint would also fill the background behind the child edit.
+                for band in bands { theme.paint_scene(scene.dc, client, band, session); }
+                if focused {
+                    assert_eq!(scene.pixel(x - 1, y), color(0xFF8A1F));
+                    assert_eq!(scene.pixel(x - 2, y), color(0xFF8A1F));
+                    assert_eq!(scene.pixel(x - 3, y), color(0x6F4E33));
+                    assert_eq!(scene.pixel(x - 4, y), color(0x34353B));
+                } else {
+                    assert_eq!(scene.pixel(x - 1, y), color(0x2E7099));
+                    assert_ne!(scene.pixel(x - 2, y), color(0xFF8A1F));
+                }
+                assert_eq!(scene.pixel(x + 3, y), sentinel);
+                assert_eq!(scene.pixel(x - 5, y), sentinel);
+            }
+        }
+
+        theme.body_focus.set(false);
+        let assert_focus = |focused| {
+            assert_eq!(theme.body_focus.get(), focused);
+            assert!(window.state.answer.get().is_none());
+            assert!(window.state.error.get().is_none());
+            // SAFETY: observe only the test thread's hidden parent.
+            assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0);
+        };
+        let deny = window.state.deny.get();
+        let pause = window.state.pause.get();
+        assert!(!deny.is_null() && !pause.is_null());
+        // SAFETY: these non-button notifications address the test's hidden
+        // parent; they are neither an input release nor a button command.
+        unsafe {
+            SendMessageW(hwnd, WM_COMMAND, (EN_SETFOCUS as WPARAM) << 16 | DENY_ID, deny as LPARAM);
+            SendMessageW(hwnd, WM_COMMAND, (EN_SETFOCUS as WPARAM) << 16 | FILE_BODY_ID, 0);
+        }
+        assert_focus(false);
+        window.focus(window.body).expect("focus only the hidden read-only edit");
+        assert_focus(true);
+        // SAFETY: EN_CHANGE is a notification only and its live edit HWND is this window's child.
+        unsafe { SendMessageW(hwnd, WM_COMMAND, (EN_CHANGE as WPARAM) << 16 | FILE_BODY_ID, window.body as LPARAM); }
+        assert_focus(true);
+        window.focus(deny).expect("move focus only; do not press deny");
+        assert_focus(false);
+        window.focus(window.body).expect("return focus to the hidden read-only edit");
+        assert_focus(true);
+        window.focus(pause).expect("move focus only; do not press pause");
+        assert_focus(false);
+    }
+
     fn installed_consolas(dc: HDC) -> bool {
         unsafe extern "system" fn found(_: *const LOGFONTW, _: *const TEXTMETRICW, _: u32, data: LPARAM) -> i32 {
             // SAFETY: EnumFontFamiliesExW synchronously passes the pointer to our writable bool.
@@ -1590,4 +1752,31 @@ fn hidden_scrollbar_cancellation_targets_only_the_review_window_or_its_child() {
     window.state.moving.set(true);
     assert_eq!(window.state.modal_cancel_target(outside), None);
     assert_eq!(window.state.modal_cancel_target(null_mut()), Some(hwnd));
+}
+
+/// Owner's manual look check: shows one real review window built by the production code.
+/// It needs SORA_REVIEW_PREVIEW=1 and otherwise returns at once, so suites never open a window.
+/// The decision is only printed. Nothing is written, launched or recorded.
+#[test]
+#[ignore = "manual Owner preview: shows a real review window only with SORA_REVIEW_PREVIEW=1; nothing runs"]
+fn manual_owner_preview_of_a_file_edit_review() {
+    if std::env::var_os("SORA_REVIEW_PREVIEW").is_none_or(|value| value != "1") {
+        return;
+    }
+    let language = if std::env::var_os("SORA_REVIEW_PREVIEW_LANG").is_some_and(|value| value == "en") {
+        Language::En
+    } else {
+        Language::Ja
+    };
+    let diff = "@@ -1,4 +1,4 @@\n タイトル: 週報（見た目確認用のダミー）\n-日付: 2026-12-16\n+日付: 2026-12-17\n 本文はそのまま\n-担当: 未定\n+担当: ミオ\n";
+    let display = DisplayText::file(&FileProposal::Edit {
+        path: r"C:\Synthetic\Preview\weekly.md".into(), old_sha256: "1".repeat(64),
+        new_sha256: "2".repeat(64), diff: diff.into(),
+    }, language).expect("synthetic preview proposal");
+    let now = Instant::now();
+    let clock = Arc::new(Mutex::new(ReviewClock::new(now)));
+    let last_step = AtomicU8::new(UiStep::Build as u8);
+    let result = run(WindowInput { review_id: "'preview-only-0000'", display: &display, review_clock: &clock },
+        test_presence(now), &last_step, &UiLoopGaps::default());
+    println!("PREVIEW_RESULT {result:?} (preview only: nothing was executed)");
 }

@@ -16,7 +16,7 @@ enum Stage { Inspect,Review,Deliver,Issued }
 struct Script {
     clock:Instant, elapsed:AtomicU64, answer_at:u64,
     hold:Option<Stage>, release:Mutex<bool>, cv:Condvar,
-    event:mpsc::Sender<Stage>, answer:DialogDecision, fail_inspect:bool, fail_send:bool,
+    event:mpsc::Sender<Stage>, answer:Mutex<DialogDecision>, fail_inspect:bool, fail_send:bool,
     extra_dialog: Mutex<Option<Arc<DialogSlot>>>,
     keep_dialog:bool,
     diagnostics: Mutex<Vec<String>>,
@@ -48,13 +48,17 @@ impl OwnerDialog for Dialog {
         self.0.step(Stage::Review);
         if !active(){return Err(DialogError::Invalidated);}
         if self.0.answer_at!=0 {self.0.advance(self.0.answer_at);}
-        Ok(self.0.answer)
+        Ok(*self.0.answer.lock().unwrap())
     }
 }
 
-struct Fake(Arc<Script>);
+struct Fake(Arc<Script>, Option<WindowIngress>);
 impl Driver for Fake {
     type Inspected=Operation;
+    fn receipt_ingress(&self) -> Option<&WindowIngress> { self.1.as_ref() }
+    fn terminal(&self,id:&str,status:&str,reason:Option<&str>,_:&'static str,_:crate::window_action_log::DebugTiming) {
+        submit_receipt(self.receipt_ingress(), id, status, reason);
+    }
     fn now(&self)->Instant {self.0.now()}
     fn diagnostic(&self,line:impl std::fmt::Display) {
         self.0.diagnostics.lock().unwrap().push(line.to_string());
@@ -110,9 +114,13 @@ struct Fixture {
 }
 impl Fixture {
     fn new(hold:Option<Stage>,answer:DialogDecision,answer_at:u64,fail_inspect:bool,fail_send:bool,keep_dialog:bool)->Self {
+        Self::with_receipts(hold, answer, answer_at, fail_inspect, fail_send, keep_dialog, None)
+    }
+    fn with_receipts(hold:Option<Stage>,answer:DialogDecision,answer_at:u64,fail_inspect:bool,fail_send:bool,
+        keep_dialog:bool, ingress: Option<WindowIngress>)->Self {
         let (event,events)=mpsc::channel();
         let script=Arc::new(Script {clock:Instant::now(),elapsed:AtomicU64::new(0),answer_at,hold,
-            release:Mutex::new(false),cv:Condvar::new(),event,answer,fail_inspect,fail_send,
+            release:Mutex::new(false),cv:Condvar::new(),event,answer:Mutex::new(answer),fail_inspect,fail_send,
             extra_dialog:Mutex::new(None),keep_dialog,diagnostics:Mutex::default(),send_failure_site:Mutex::default(),pre_issue_target_change_site:Mutex::default(),
             proof_id:AtomicU64::new(0),paired_reviews:AtomicU64::new(0)});
         let watch=SessionWatch::ready_for_test(7);
@@ -122,7 +130,7 @@ impl Fixture {
             .with_file_test_clock(move||clock.now());
         let owner=OwnerEvidence {sid:"synthetic".into(),session:7,authentication_id:(1,1),active:true,unlocked:true};
         Self {p:Arc::new(Actions {app:"Synthetic.App_0123456789abc".into(),owner,review:Arc::new(review),
-            state:Mutex::default(),wake:Condvar::new(),driver:Fake(Arc::clone(&script))}),script,events,
+            state:Mutex::default(),wake:Condvar::new(),driver:Fake(Arc::clone(&script), ingress)}),script,events,
             host:Arc::new(AtomicBool::new(true)),watch}
     }
     fn offer(&self,id:&str)->Value {
@@ -365,4 +373,162 @@ fn window_action_status_wait_is_bounded_and_wakes_on_completion_or_retire() {
     let t=thread::spawn(move||waiter.status(ID,Duration::from_secs(20)).unwrap());
     f.p.retire();
     assert_eq!(t.join().unwrap(),wire::pending(ID));
+}
+
+#[test]
+fn window_action_receipts_record_only_the_winning_terminal_result() {
+    for (answer, inspect, send, expired, wanted, why) in [
+        (DialogDecision::Approve,false,false,false,"SENT",None),
+        (DialogDecision::Deny,false,false,false,"DENIED",None),
+        (DialogDecision::Expired,false,false,false,"TIMED_OUT",Some("EXPIRED")),
+        (DialogDecision::Closed,false,false,false,"TIMED_OUT",Some("CLOSED")),
+        (DialogDecision::Approve,true,false,false,"NOT_STARTED",Some("TARGET_CHANGED")),
+        (DialogDecision::Approve,false,true,false,"OUTCOME_UNKNOWN",None),
+        (DialogDecision::Approve,false,false,true,"OUTCOME_UNKNOWN",None),
+    ] {
+        let (ingress, rx) = WindowIngress::window_for_test();
+        let answer_at = if answer == DialogDecision::Expired { 45_001 } else { 0 };
+        let f = Fixture::with_receipts(expired.then_some(Stage::Issued), answer, answer_at, inspect, send, false, Some(ingress));
+        let args = wire::tests::args(ID);
+        assert_eq!(f.p.request(args.as_object().unwrap(),None).unwrap(),wire::refused(Some(ID),"HostUnavailable"));
+        assert!(rx.try_recv().is_err(), "refusal must not become a receipt");
+        assert_eq!(f.offer(ID), wire::pending(ID));
+        if expired {
+            f.until(Stage::Issued);
+            assert_eq!(f.status(ID), wire::pending(ID));
+            assert!(rx.try_recv().is_err(), "pending must not become a receipt");
+            f.script.advance(15_001);
+            assert_eq!(f.status(ID), wire::final_reply(ID,"OUTCOME_UNKNOWN"));
+            f.script.release(); // The late SENT attempt must not win or create a second receipt.
+        }
+        let live = f.ready();
+        assert_eq!(live["status"], wanted);
+        assert_eq!(live.get("reason").and_then(Value::as_str), why);
+        f.p.shutdown().unwrap();
+        assert_eq!(f.status(ID), live);
+        let receipt = rx.try_recv().unwrap().reply();
+        assert_eq!(receipt["action_id"], ID);
+        assert_eq!(receipt["recorded_status"], wanted);
+        assert_eq!(receipt.get("recorded_reason").and_then(Value::as_str), why);
+        assert!(rx.try_recv().is_err(), "only one winning receipt");
+    }
+}
+
+#[test]
+fn window_action_receipt_foreground_picture_reason_and_queue_failure_keep_live_reply() {
+    let (ingress, rx) = WindowIngress::window_for_test();
+    let f = Fixture::with_receipts(None,DialogDecision::Approve,0,false,false,false,Some(ingress));
+    *f.script.pre_issue_target_change_site.lock().unwrap() = Some("deliver_patch_after_raise");
+    let mut args = wire::tests::args(ID);
+    args["operation"] = serde_json::json!("set_text");
+    args["text"] = serde_json::json!("synthetic private marker");
+    assert_eq!(f.p.request(args.as_object().unwrap(),
+        Some(Host(HostHandle::Fake(Arc::clone(&f.host))))).unwrap(), wire::pending(ID));
+    assert_eq!(f.ready(), wire::foreground_picture_needed(ID));
+    f.p.shutdown().unwrap();
+    let recorded = rx.try_recv().unwrap().reply();
+    assert_eq!(recorded["recorded_status"],"NOT_STARTED");
+    assert_eq!(recorded["recorded_reason"],"TARGET_CHANGED");
+    assert!(!recorded.to_string().contains("synthetic private marker"));
+    assert!(rx.try_recv().is_err());
+
+    for disconnected in [false, true] {
+        let (ingress, rx) = WindowIngress::window_for_test();
+        let kept = if disconnected { drop(rx); None } else {
+            for i in 0..32 { ingress.submit_window(&format!("{i:032x}"), receipts::Status::Sent, None); }
+            Some(rx)
+        };
+        let f = Fixture::with_receipts(None,DialogDecision::Deny,0,false,false,false,Some(ingress));
+        assert_eq!(f.offer(ID), wire::pending(ID));
+        let want = wire::final_reply(ID,"DENIED");
+        assert_eq!(serde_json::to_vec(&f.ready()).unwrap(), serde_json::to_vec(&want).unwrap());
+        assert_eq!(f.status(ID), want);
+        f.p.shutdown().unwrap();
+        if let Some(rx) = kept {
+            assert_eq!(rx.try_iter().count(), 32);
+        }
+    }
+}
+
+#[test]
+#[ignore = "private synthetic directory and native receipt lease only; no window or broker"]
+fn window_action_receipt_restarts_without_review_or_delivery() {
+    use crate::{broker_runner::tests::fixture,
+        command_receipts::{Outcome, live::Worker as CommandWorker},
+        owner_storage::{OwnerLease, ensure_owner_storage},
+        window_action_receipts::WindowWorker};
+    use serde_json::json;
+    use std::fs;
+    const MISSING: &str = "cccccccccccccccccccccccccccccccc";
+    let parent = fixture();
+    let storage = ensure_owner_storage(&parent).expect("synthetic Owner storage");
+    let name = parent.file_name().unwrap().to_string_lossy();
+    let lease_name = format!(r"Local\SoraWindowActionReceiptRestart.{name}");
+    let command_name = format!(r"Local\SoraCommandReceiptRestart.{name}");
+    let leaf = storage.join("window-action-receipts-v1.json");
+    let command_leaf = storage.join("command-receipts-v1.json");
+
+    let (command, command_ingress) = CommandWorker::start_native_fixture(storage.clone(), command_name);
+    command_ingress.submit(ID, Outcome::Completed);
+    assert_eq!(command.stop(), 0);
+    let command_bytes = fs::read(&command_leaf).expect("synthetic command snapshot");
+
+    let off = Fixture::new(None,DialogDecision::Deny,0,false,false,false);
+    assert_eq!(serde_json::to_vec(&off.status(MISSING)).unwrap(), br#"{"action_id":"cccccccccccccccccccccccccccccccc","auto_retry":false,"required_action":"REPORT_AND_WAIT","status":"UNKNOWN"}"#);
+    assert!(!leaf.exists());
+    assert_eq!(off.events.try_iter().count(), 0);
+
+    let (worker, ingress) = WindowWorker::start_window_fixture(storage.clone(), lease_name.clone());
+    let before = Fixture::with_receipts(None,DialogDecision::Approve,0,false,false,false,Some(ingress));
+    let mut missing = wire::final_reply(MISSING, "UNKNOWN");
+    missing["receipt"] = json!("NOT_FOUND");
+    assert_eq!(before.status(MISSING), missing);
+    assert!(!leaf.exists(), "a lookup does not create a leaf");
+    assert_eq!(before.events.try_iter().count(), 0);
+    assert_eq!(before.offer(ID), wire::pending(ID));
+    let sent = wire::final_reply(ID,"SENT");
+    assert_eq!(before.ready(), sent);
+    let deadline = Instant::now()+Duration::from_secs(3);
+    while before.p.state.lock().unwrap().worker.as_ref().is_some_and(|h| !h.is_finished()) {
+        assert!(Instant::now()<deadline, "synthetic delivery did not exit");
+        thread::yield_now();
+    }
+    *before.script.answer.lock().unwrap() = DialogDecision::Deny;
+    assert_eq!(before.offer(OTHER), wire::pending(OTHER));
+    assert_eq!(before.p.status(OTHER, Duration::from_secs(3)).unwrap(), wire::final_reply(OTHER,"DENIED"));
+    // Present-day memory still has priority even if native receipt I/O is busy.
+    assert_eq!(before.status(ID), sent);
+    assert_eq!(before.events.try_iter().collect::<Vec<_>>(),
+        [Stage::Inspect, Stage::Review, Stage::Deliver, Stage::Issued, Stage::Inspect, Stage::Review]);
+    before.p.shutdown().unwrap();
+    drop(before);
+    assert_eq!(worker.stop(), 0);
+
+    let (worker, ingress) = WindowWorker::start_window_fixture(storage.clone(), lease_name.clone());
+    let after = Fixture::with_receipts(None,DialogDecision::Deny,0,false,false,false,Some(ingress));
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    for (id, wanted) in [(ID, "SENT"),(OTHER, "DENIED")] {
+        let got = after.status(id);
+        assert_eq!(got, json!({"status":"RECORDED","action_id":id,"recorded_status":wanted,
+            "observed_at_utc":got["observed_at_utc"],"source":"RECEIPT","origin_verified":false,
+            "required_action":"REPORT_AND_WAIT","auto_retry":false}));
+        assert!(got["observed_at_utc"].as_u64().is_some_and(|at| at <= now));
+        assert!(wire::WindowAction::Status.validates_reply(&got, Some(id)));
+    }
+    assert_eq!(after.status(MISSING), missing);
+    let mut unavailable = wire::final_reply(MISSING, "UNKNOWN");
+    unavailable["receipt"] = json!("UNAVAILABLE");
+    {
+        let _lease = OwnerLease::acquire_synthetic(&lease_name).unwrap();
+        assert_eq!(after.status(MISSING), unavailable);
+    }
+    fs::write(&leaf, b"synthetically corrupt").unwrap();
+    assert_eq!(after.status(MISSING), unavailable);
+    assert_eq!(serde_json::to_vec(&off.status(MISSING)).unwrap(),
+        serde_json::to_vec(&wire::final_reply(MISSING,"UNKNOWN")).unwrap(), "OFF must not read the corrupt leaf");
+    assert_eq!(after.events.try_iter().count(), 0, "no review/deliver on restarted status");
+    after.p.shutdown().unwrap();
+    drop(after);
+    assert_eq!(worker.stop(), 0);
+    assert_eq!(fs::read(&command_leaf).unwrap(), command_bytes, "window worker never replaces command leaf");
 }

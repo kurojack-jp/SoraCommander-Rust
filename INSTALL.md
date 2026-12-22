@@ -142,7 +142,7 @@ If the folders and app it shows are right, start it, read what it shows again, a
 
 To stop, press **Ctrl+C once** in that window. `[STOPPED]` appears only when both the Broker and the tunnel have stopped. If you see `[HOLD]`, check which processes are left and the state of the original request, and do not resend an action whose result is unknown.
 
-Verified on the author's PC (December 2026): reading, command approve and reject, screenshots, a click on the app while it was behind another window, and stopping with one Ctrl+C. Not yet verified: other apps and environments, and scrolling or text entry through the unified launch.
+Verified on the author's PC (December 2026): reading, command approve and reject, screenshots, clicking, scrolling and text entry in one app (also while it was behind another window), and stopping with one Ctrl+C. Not yet verified: other apps and environments.
 
 ### Smaller launchers
 
@@ -196,15 +196,20 @@ On the author's PC, dots searched in an app's settings (click and text entry) an
 
 ## After a stop or restart
 
-With the unified launch, each command keeps a small receipt: its request ID, final result and time, nothing else (no command, output, path or exit code). Receipts are kept for 7 days, up to 256. Commands that you type into interactively are not saved.
+With the unified launch, each command and each screen action keeps a small receipt.
 
-After you stop and start the unified launch again, ask ChatGPT or dots for `request_status` with the original request ID:
+- A command receipt holds the request ID, final result and time, nothing else (no command, output, path or exit code). Commands that you type into interactively are not saved.
+- A screen action receipt holds the action ID, final result, a short reason code if there is one, and the time, nothing else (no text, position, picture or app name).
 
-- `"status": "RECORDED"` with `recorded_outcome` (for example `COMPLETED`, `CANCELLED`, `DENIED`) and `source: RECEIPT` tells you what happened.
+Receipts are kept for 7 days, up to 256 of each kind.
+
+After you stop and start the unified launch again, ask ChatGPT or dots for `request_status` with the original request ID, or `window_action_status` with the original action ID:
+
+- `"status": "RECORDED"` with `source: RECEIPT` tells you what happened. The result is in `recorded_outcome` for a command (for example `COMPLETED`, `CANCELLED`, `DENIED`) and in `recorded_status` for a screen action (for example `SENT`, `DENIED`).
 - `UNKNOWN` with `receipt: NOT_FOUND` means there is no receipt. It is **not** proof that nothing ran.
-- A receipt never re-runs the command and never allows a retry. `origin_verified: false` means it does not check which client sent the request.
+- A receipt is a record from an earlier run, not the current state of the window. It never re-runs anything and never allows a retry. `origin_verified: false` means it does not check which client sent the request.
 
-Verified on the author's PC (December 2026): a completed command and a command stopped by Ctrl+C while running both showed the right result after a restart. The smaller launchers do not keep receipts.
+Verified on the author's PC (December 2026): a completed command and a command stopped by Ctrl+C while running, a screen action that was sent and one that was denied all showed the right result after a restart. The smaller launchers do not keep receipts.
 
 ## Troubleshooting
 

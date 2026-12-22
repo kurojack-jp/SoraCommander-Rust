@@ -255,6 +255,8 @@ fn with_next(mut value: Value, request: bool) -> Value {
             "Nothing was done. Tell the Owner and wait. Do not ask again without a new instruction.",
         Some("OUTCOME_UNKNOWN") if request =>
             "It may have happened. Call window_action_status with the same action_id. Never send it again.",
+        Some("RECORDED") =>
+            "This is a record from an earlier run, not the current window state. Never resend the operation, even with a new ID. If the current state is needed, tell the Owner before taking one new picture. Report the record to the Owner and wait.",
         Some("OUTCOME_UNKNOWN" | "UNKNOWN") =>
             "It may have happened. Tell the Owner and wait. Never send it again, also not with a new ID.",
         Some("REFUSED") => match value["error"].as_str() {
@@ -303,6 +305,32 @@ mod tests {
     }
     fn kept(host: &WindowActions) -> bool { host.state.lock().unwrap().picture.is_some() }
     fn open(host: &WindowActions) -> Option<String> { host.state.lock().unwrap().open.clone() }
+
+    #[tokio::test]
+    async fn window_action_receipt_status_is_not_a_new_request_or_a_live_picture() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let host = WindowActions::new(BrokerRead::with_window_exchange(move |plan, _| {
+            let frame: Value = serde_json::from_slice(&plan.frame()[4..]).unwrap();
+            assert_eq!(frame["action"], "window_action_status");
+            assert_eq!(frame["arguments"]["action_id"], A);
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(response(plan, json!({"status":"RECORDED","recorded_status":"SENT",
+                "observed_at_utc":1_795_000_000_u64,"source":"RECEIPT","origin_verified":false,
+                "required_action":"REPORT_AND_WAIT"})))
+        }));
+        let got = host.status(status(A)).await;
+        assert_eq!(got["status"], "RECORDED");
+        assert_eq!(got["action_id"], A);
+        assert_eq!(got["recorded_status"], "SENT");
+        assert_eq!(got["auto_retry"], false);
+        let advice = got["next"].as_str().unwrap();
+        for exact in ["earlier run", "not the current window state", "even with a new ID",
+            "tell the Owner before taking one new picture", "Report the record to the Owner and wait"] {
+            assert!(advice.contains(exact));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
 
     #[tokio::test]
     async fn window_action_focus_only_transport_has_no_text() {

@@ -107,6 +107,7 @@ enum ReviewDiagnostic {
     UnavailablePanic { after: &'static str },
     Display { step: &'static str, area: Option<(i32, i32)> },
     Invalidated { step: &'static str },
+    PresencePoll { timing: dialog::PresencePoll, ui_gap_ms: u64 },
 }
 
 impl fmt::Display for ReviewDiagnostic {
@@ -120,11 +121,25 @@ impl fmt::Display for ReviewDiagnostic {
                 Ok(())
             }
             Self::Invalidated { step } => write!(f, "[DIAG] review invalidated step={step}"),
+            Self::PresencePoll { timing, ui_gap_ms } => write!(f,
+                "[DIAG] review invalidated step=ui_presence_poll late_ms={} check_ms={} owner_ms={} active_ms={} age_ms={} ui_gap_ms={ui_gap_ms}",
+                timing.late.as_millis(), timing.check.as_millis(), timing.owner.as_millis(),
+                timing.active.as_millis(), timing.age.as_millis()),
         }
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PresenceChecks {
+    owner: Duration,
+    active: Duration,
+}
+
 thread_local! {
+    // Only the dialog-call thread reads and writes this for each keep_open call.
+    static PRESENCE_CHECKS: Cell<PresenceChecks> = const {
+        Cell::new(PresenceChecks { owner: Duration::ZERO, active: Duration::ZERO })
+    };
     // Workers send this with their answer. Only the caller that returns the
     // terminal error writes it, even when a timed-out worker exits later.
     static REVIEW_DIAGNOSTIC: Cell<Option<ReviewDiagnostic>> = const { Cell::new(None) };
@@ -160,12 +175,12 @@ fn report_review_failure<T>(review: impl FnOnce() -> Result<T, DialogError>) -> 
     let previous = REVIEW_DIAGNOSTIC.take();
     let result = review();
     let diagnostic = REVIEW_DIAGNOSTIC.replace(previous);
-    use ReviewDiagnostic::{Display, Invalidated, UnavailablePanic, UnavailableStep};
+    use ReviewDiagnostic::{Display, Invalidated, PresencePoll, UnavailablePanic, UnavailableStep};
     let diagnostic = match (result.as_ref(), diagnostic) {
         (Ok(_), _) => return result,
         (Err(DialogError::Unavailable), Some(step @ (UnavailableStep { .. } | UnavailablePanic { .. }))) => step,
         (Err(DialogError::Display), Some(step @ Display { .. })) => step,
-        (Err(DialogError::Invalidated), Some(step @ Invalidated { .. })) => step,
+        (Err(DialogError::Invalidated), Some(step @ (Invalidated { .. } | PresencePoll { .. }))) => step,
         (Err(DialogError::Unavailable), _) => UnavailableStep { name: "dialog_result", win32: 0 },
         (Err(DialogError::Display), _) => Display { step: "display:unknown", area: None },
         (Err(DialogError::Invalidated), _) => Invalidated { step: "unknown" },
@@ -697,9 +712,9 @@ impl OwnerReview {
             let answer = catch_unwind(AssertUnwindSafe(|| {
                 let mut revoked = false;
                 let mut keep_open = || {
-                    revoked |= !owner_guard(&shutdown, &binding, owner_present.as_ref())
-                        || matches!(&subject, DialogSubject::Command(pending) if !store.has_claim(pending))
-                        || !active();
+                    revoked |= !timed_keep_open(&shutdown, &binding, owner_present.as_ref(),
+                        || !matches!(&subject, DialogSubject::Command(pending) if !store.has_claim(pending)),
+                        &active, Instant::now);
                     !revoked
                 };
                 if !keep_open() || !review_clock.lock().is_ok_and(|timer| !timer.expired(clock())) {
@@ -722,6 +737,11 @@ impl OwnerReview {
             })).unwrap_or_else(|_| Err(unavailable_panic(last_step.get())));
             drop(slot);
             let _ = send.send((answer, REVIEW_DIAGNOSTIC.take()));
+            // The UI has exited and the answer is already handed off. A full
+            // stderr pipe cannot hold the slot or delay the result handoff.
+            if let Some(summary) = dialog::take_presence_summary() {
+                write_diagnostic(summary);
+            }
         });
         if let Err(error) = spawned {
             return Err(unavailable_os("dialog_thread_spawn", error));
@@ -773,6 +793,26 @@ pub(crate) fn random_review_id<const N: usize>() -> Result<String, DialogError> 
     };
     if status != 0 { return Err(unavailable("review_id_rng", 0)); }
     Ok(crate::read_files::hex_digest(&bytes))
+}
+
+fn timed_keep_open(
+    shutdown: &ReviewShutdown, binding: &ReviewBinding, owner_present: &dyn Fn() -> bool,
+    claimed: impl FnOnce() -> bool, active: impl FnOnce() -> bool, now: impl Fn() -> Instant,
+) -> bool {
+    PRESENCE_CHECKS.set(PresenceChecks::default());
+    let measured_owner = || {
+        let began = now();
+        let present = owner_present();
+        PRESENCE_CHECKS.set(PresenceChecks { owner: now().saturating_duration_since(began), active: Duration::ZERO });
+        present
+    };
+    owner_guard(shutdown, binding, &measured_owner) && claimed() && {
+        let began = now();
+        let result = active();
+        let checks = PRESENCE_CHECKS.get();
+        PRESENCE_CHECKS.set(PresenceChecks { active: now().saturating_duration_since(began), ..checks });
+        result
+    }
 }
 
 fn owner_guard(shutdown: &ReviewShutdown, binding: &ReviewBinding, owner_present: &dyn Fn() -> bool) -> bool {

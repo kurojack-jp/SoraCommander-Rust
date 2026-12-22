@@ -59,9 +59,9 @@ impl Backend {
     }
 
     pub(super) fn enable_window_action(&mut self, app: String, owner: crate::broker_link::OwnerEvidence,
-        log: Option<crate::window_action_log::Sink>,
+        log: Option<crate::window_action_log::Sink>, receipts: Option<crate::window_action_receipts::WindowIngress>,
     ) {
-        self.window_action=Some(WindowPilot::new(app,owner,Arc::clone(&self.reviews.review),log));
+        self.window_action=Some(WindowPilot::new(app,owner,Arc::clone(&self.reviews.review),log,receipts));
     }
 
     pub(super) fn enable_interactive(&mut self, python: Arc<InteractivePython>) {

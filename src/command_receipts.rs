@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 pub const RETENTION_SECONDS: u64 = 7 * 24 * 60 * 60;
 pub const MAX_RECORDS: usize = 256;
 pub const MAX_BYTES: usize = 64 * 1024;
-const MAX_TIMESTAMP: u64 = 253_402_300_799;
-const VERSION: u8 = 1;
+pub(crate) const MAX_TIMESTAMP: u64 = 253_402_300_799;
+pub(crate) const VERSION: u8 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -48,7 +48,7 @@ pub enum Lookup {
     NotFound,
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
@@ -70,84 +70,113 @@ impl Receipt {
         Ok(())
     }
 
-    fn expired(&self, now_utc: u64) -> bool {
-        // Only called after validation rejects all future timestamps.
-        now_utc - self.observed_at_utc >= RETENTION_SECONDS
-    }
 }
 
+/// Shared, bounded snapshot envelope. The row type fixes the on-disk kind and keys.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Receipts {
-    records: Vec<Receipt>,
+pub struct Receipts<R = Receipt> {
+    records: Vec<R>,
 }
 
-impl Default for Receipts {
+impl<R> Default for Receipts<R> {
     fn default() -> Self { Self { records: Vec::new() } }
 }
 
-impl Receipts {
+pub(crate) trait ReceiptRow: Clone + Serialize + serde::de::DeserializeOwned {
+    fn validate_wire_shape(_bytes: &[u8]) -> Result<(), Hold> { Ok(()) }
+    fn id(&self) -> &str;
+    fn timestamp(&self) -> u64;
+    fn validate_at(&self, now_utc: u64) -> Result<(), Hold>;
+    fn same_result(&self, other: &Self) -> bool;
+}
+
+impl ReceiptRow for Receipt {
+    fn id(&self) -> &str { &self.request_id }
+    fn timestamp(&self) -> u64 { self.observed_at_utc }
+    fn validate_at(&self, now_utc: u64) -> Result<(), Hold> { Receipt::validate_at(self, now_utc) }
+    fn same_result(&self, other: &Self) -> bool { self.outcome == other.outcome }
+}
+
+#[allow(private_bounds)] // The public command API below remains concrete.
+impl<R: ReceiptRow> Receipts<R> {
     fn validate_at(&self, now_utc: u64) -> Result<(), Hold> {
         if now_utc > MAX_TIMESTAMP { return Err(Hold::InvalidClock); }
         if self.records.len() > MAX_RECORDS { return Err(Hold::TooManyRecords); }
         let mut seen = std::collections::BTreeSet::new();
         for row in &self.records {
             row.validate_at(now_utc)?;
-            if !seen.insert(row.request_id.as_str()) { return Err(Hold::DuplicateId); }
+            if !seen.insert(row.id()) { return Err(Hold::DuplicateId); }
         }
         Ok(())
     }
 
-    pub fn from_bytes(bytes: &[u8], now_utc: u64) -> Result<Self, Hold> {
+    pub(crate) fn decode_rows(bytes: &[u8], now_utc: u64) -> Result<Self, Hold> {
         if bytes.len() > MAX_BYTES { return Err(Hold::TooLarge); }
+        R::validate_wire_shape(bytes)?;
         let value: Self = serde_json::from_slice(bytes).map_err(|_| Hold::InvalidFormat)?;
         value.validate_at(now_utc)?;
         Ok(value)
     }
 
-    /// Serialize to bytes only. The caller owns any file I/O and its gates.
-    pub fn to_bytes(&self, now_utc: u64) -> Result<Vec<u8>, Hold> {
+    pub(crate) fn encode_rows(&self, now_utc: u64) -> Result<Vec<u8>, Hold> {
         self.validate_at(now_utc)?;
         let bytes = serde_json::to_vec(self).map_err(|_| Hold::InvalidFormat)?;
         if bytes.len() > MAX_BYTES { return Err(Hold::TooLarge); }
         Ok(bytes)
     }
 
-    pub fn lookup(&self, original_id: &str, now_utc: u64) -> Result<Lookup, Hold> {
+    pub(crate) fn find_row(&self, original_id: &str, now_utc: u64) -> Result<Option<&R>, Hold> {
         if !valid_id(original_id) { return Err(Hold::InvalidId); }
         self.validate_at(now_utc)?;
-        Ok(self.records.iter().find(|row| row.request_id == original_id && !row.expired(now_utc))
-            .map_or(Lookup::NotFound, |row| Lookup::Found {
-                outcome: row.outcome, observed_at_utc: row.observed_at_utc,
-            }))
+        // Validation above rejects all future timestamps.
+        Ok(self.records.iter().find(|row| row.id() == original_id
+            && now_utc - row.timestamp() < RETENTION_SECONDS))
     }
 
-    pub fn record(&mut self, row: Receipt, now_utc: u64) -> Result<RecordResult, Hold> {
+    pub(crate) fn insert_row(&mut self, row: R, now_utc: u64) -> Result<RecordResult, Hold> {
         self.validate_at(now_utc)?;
         row.validate_at(now_utc)?;
-        if let Some(old) = self.records.iter().find(|old| old.request_id == row.request_id) {
-            return if old.outcome == row.outcome { Ok(RecordResult::AlreadyRecorded) }
+        if let Some(old) = self.records.iter().find(|old| old.id() == row.id()) {
+            return if old.same_result(&row) { Ok(RecordResult::AlreadyRecorded) }
                 else { Err(Hold::ConflictingOutcome) };
         }
-        if row.expired(now_utc) { return Ok(RecordResult::NotRetained); }
+        if now_utc - row.timestamp() >= RETENTION_SECONDS { return Ok(RecordResult::NotRetained); }
 
         let mut next = self.clone();
-        next.records.retain(|old| !old.expired(now_utc));
-        let id = row.request_id.clone();
+        next.records.retain(|old| now_utc - old.timestamp() < RETENTION_SECONDS);
+        let id = row.id().to_owned();
         next.records.push(row);
         // Oldest observation first; ties break by ID for deterministic pruning.
-        next.records.sort_unstable_by(|a,b| a.observed_at_utc.cmp(&b.observed_at_utc)
-            .then_with(|| a.request_id.cmp(&b.request_id)));
+        next.records.sort_unstable_by(|a,b| a.timestamp().cmp(&b.timestamp())
+            .then_with(|| a.id().cmp(b.id())));
         if next.records.len() > MAX_RECORDS { next.records.remove(0); }
-        while !next.records.is_empty() && next.to_bytes(now_utc) == Err(Hold::TooLarge) {
+        while !next.records.is_empty() && next.encode_rows(now_utc) == Err(Hold::TooLarge) {
             next.records.remove(0);
         }
-        next.to_bytes(now_utc)?; // Fail closed before replacing the prior snapshot.
-        if !next.records.iter().any(|row| row.request_id == id) {
+        next.encode_rows(now_utc)?; // Fail closed before replacing the prior snapshot.
+        if !next.records.iter().any(|row| row.id() == id) {
             return Ok(RecordResult::NotRetained);
         }
         *self = next;
         Ok(RecordResult::Inserted)
+    }
+}
+
+impl Receipts {
+    pub fn from_bytes(bytes: &[u8], now_utc: u64) -> Result<Self, Hold> { Self::decode_rows(bytes, now_utc) }
+
+    /// Serialize to bytes only. The caller owns any file I/O and its gates.
+    pub fn to_bytes(&self, now_utc: u64) -> Result<Vec<u8>, Hold> { self.encode_rows(now_utc) }
+
+    pub fn lookup(&self, original_id: &str, now_utc: u64) -> Result<Lookup, Hold> {
+        Ok(self.find_row(original_id, now_utc)?.map_or(Lookup::NotFound, |row| Lookup::Found {
+            outcome: row.outcome, observed_at_utc: row.observed_at_utc,
+        }))
+    }
+
+    pub fn record(&mut self, row: Receipt, now_utc: u64) -> Result<RecordResult, Hold> {
+        self.insert_row(row, now_utc)
     }
 }
 
@@ -293,6 +322,7 @@ mod storage {
 
     struct NativeSnapshot<'a> {
         directory: PrivateDirectory,
+        leaf: &'static str,
         // The caller must hold the corresponding exclusive Owner lease for
         // the full read/modify/publish transaction. Opening never creates.
         _lease: &'a OwnerLease,
@@ -300,13 +330,17 @@ mod storage {
 
     impl<'a> NativeSnapshot<'a> {
         fn open(path: &Path, lease: &'a OwnerLease) -> Result<Self,StoreError> {
-            Ok(Self { directory: PrivateDirectory::open(path)?, _lease: lease })
+            Self::open_leaf(path, lease, LEAF)
+        }
+
+        fn open_leaf(path: &Path, lease: &'a OwnerLease, leaf: &'static str) -> Result<Self,StoreError> {
+            Ok(Self { directory: PrivateDirectory::open(path)?, leaf, _lease: lease })
         }
     }
 
     impl Snapshot for NativeSnapshot<'_> {
         fn read_published(&self) -> Result<Option<Vec<u8>>,StoreError> {
-            let Some(file) = self.directory.read(LEAF)? else { return Ok(None); };
+            let Some(file) = self.directory.read(self.leaf)? else { return Ok(None); };
             let mut bytes = Vec::new();
             file.take((MAX_BYTES+1) as u64).read_to_end(&mut bytes)
                 .map_err(PrivateFileError::from)?;
@@ -318,7 +352,7 @@ mod storage {
             if bytes.len() > MAX_BYTES { return Err(Hold::TooLarge.into()); }
             // Existing Owner storage stages in the pinned directory, flushes,
             // verifies the leaf, and publishes by same-directory atomic rename.
-            Ok(self.directory.replace(LEAF,bytes)?)
+            Ok(self.directory.replace(self.leaf,bytes)?)
         }
     }
 

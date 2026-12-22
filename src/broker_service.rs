@@ -91,9 +91,9 @@ impl BrokerService {
     }
 
     pub(crate) fn enable_window_action(&mut self, app: String, owner: crate::broker_link::OwnerEvidence,
-        log: Option<crate::window_action_log::Sink>,
+        log: Option<crate::window_action_log::Sink>, receipts: Option<crate::window_action_receipts::WindowIngress>,
     ) {
-        self.backend.enable_window_action(app, owner, log);
+        self.backend.enable_window_action(app, owner, log, receipts);
     }
 
     /// Raw wire adapter. The pipe authenticates and independently disconnects

@@ -50,7 +50,7 @@ use windows_sys::Win32::{
         Shell::SHCreateMemStream,
         WindowsAndMessaging::{
             AdjustWindowRectEx, BS_OWNERDRAW, CreateWindowExW, DefWindowProcW,
-            DestroyWindow, DispatchMessageW, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY,
+            DestroyWindow, DispatchMessageW, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY,
             FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GetClientRect, GetForegroundWindow,
             GetSystemMetrics, GetWindowRect, GetWindowTextW,
             HTCAPTION, HTCLOSE, HTMINBUTTON, IDC_ARROW, ISMEX_NOSEND, InSendMessageEx, IsChild, IsIconic, IsWindowVisible,
@@ -80,7 +80,8 @@ use windows_sys::core::{IUnknown_Vtbl, w};
 use super::{DIALOG_BUDGET, DIALOG_PAUSE_CAP, DialogDecision, DialogError, DialogInput, FILE_BODY_MAX_UNITS,
     FileDialogInput, FileProposal, LaunchCommand, Language, OwnerDialog, SharedReviewClock,
     WindowActionKind, WindowActionProposal, WindowPicture,
-    REVIEW_DIAGNOSTIC, ReviewDiagnostic, display_failure, invalidated, unavailable, unavailable_os, unavailable_panic,
+    PRESENCE_CHECKS, REVIEW_DIAGNOSTIC, PresenceChecks, ReviewDiagnostic, display_failure, invalidated,
+    unavailable, unavailable_os, unavailable_panic,
     write_diagnostic};
 
 const MAX_TEXT_UNITS: usize = 4096;
@@ -155,6 +156,10 @@ const CAUTION: COLORREF = color(0x2B2140);
 const INFORMATION: COLORREF = color(0x0F2C48);
 const BODY_BACKGROUND: COLORREF = color(0x06101E);
 const BODY_TEXT: COLORREF = color(0xE8EEF9);
+const BODY_FRAME: COLORREF = color(0x2E7099);
+const BODY_GLOW_MIDDLE: COLORREF = color(0x6F4E33);
+const BODY_GLOW_OUTER: COLORREF = color(0x34353B);
+const BODY_FOCUS_WIDTH: i32 = 4;
 
 const ASSETS: [&[u8]; 3] = [
     include_bytes!("assets/sora-waiting.png"),
@@ -626,6 +631,88 @@ fn observed_window_rect(hwnd: HWND) -> Option<RECT> {
     (unsafe { GetWindowRect(hwnd, &mut rect) } != 0).then_some(rect)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct PresencePoll {
+    pub(super) late: Duration,
+    pub(super) check: Duration,
+    pub(super) owner: Duration,
+    pub(super) active: Duration,
+    pub(super) age: Duration,
+}
+
+impl PresencePoll {
+    fn measure(scheduled: Instant, began: Instant, ended: Instant, previous: Instant, checks: PresenceChecks) -> Self {
+        Self {
+            late: began.saturating_duration_since(scheduled),
+            check: ended.saturating_duration_since(began),
+            owner: checks.owner,
+            active: checks.active,
+            age: ended.saturating_duration_since(previous),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct PresenceSummary {
+    polls: u64,
+    maximum: PresencePoll,
+    ui_gap_ms: u64,
+}
+
+impl PresenceSummary {
+    fn record(&mut self, timing: PresencePoll) {
+        self.polls = self.polls.saturating_add(1);
+        self.maximum = PresencePoll {
+            late: self.maximum.late.max(timing.late),
+            check: self.maximum.check.max(timing.check),
+            owner: self.maximum.owner.max(timing.owner),
+            active: self.maximum.active.max(timing.active),
+            age: self.maximum.age.max(timing.age),
+        };
+    }
+}
+
+impl fmt::Display for PresenceSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let timing = self.maximum;
+        write!(f, "[DIAG] review presence polls={} late_max_ms={} check_max_ms={} owner_max_ms={} active_max_ms={} age_max_ms={} ui_gap_max_ms={}",
+            self.polls, timing.late.as_millis(), timing.check.as_millis(), timing.owner.as_millis(),
+            timing.active.as_millis(), timing.age.as_millis(), self.ui_gap_ms)
+    }
+}
+
+thread_local! {
+    static PRESENCE_SUMMARY: Cell<Option<PresenceSummary>> = const { Cell::new(None) };
+}
+
+pub(super) fn take_presence_summary() -> Option<PresenceSummary> {
+    PRESENCE_SUMMARY.take()
+}
+
+#[derive(Default)]
+struct UiLoopGaps {
+    all_ms: AtomicU64,
+    since_confirmed_ms: AtomicU64,
+}
+
+impl UiLoopGaps {
+    fn observe(&self, previous: Option<Instant>, now: Instant) {
+        let Some(previous) = previous else { return };
+        let gap = now.saturating_duration_since(previous).as_millis().min(u64::MAX.into()) as u64;
+        if gap != 0 {
+            // A completed loop interval belongs to the segment in which this
+            // atomic observes it. Reset and fetch_max have one order; a gap
+            // crossing that reset is counted in the new segment.
+            self.since_confirmed_ms.fetch_max(gap, Ordering::Relaxed);
+            self.all_ms.fetch_max(gap, Ordering::Relaxed);
+        }
+    }
+
+    fn confirmed(&self) {
+        self.since_confirmed_ms.swap(0, Ordering::Relaxed);
+    }
+}
+
 fn show_review(
     input: WindowInput<'_>, keep_open: &mut (dyn FnMut() -> bool + Send),
 ) -> Result<DialogDecision, DialogError> {
@@ -636,17 +723,23 @@ fn show_review(
     let presence = Arc::new(ConfirmedPresence(Mutex::new(Some(checked_at + MAX_CHECK_AGE))));
     let poll = Duration::from_millis(POLL_MS.into());
     let last_step = AtomicU8::new(UiStep::Build as u8);
+    let gaps = UiLoopGaps::default();
     thread::scope(|scope| {
         let (send, receive) = mpsc::sync_channel(1);
         let ui_presence = Arc::clone(&presence);
         let last_step = &last_step;
+        let gaps = &gaps;
         let worker = thread::Builder::new().name("sora-owner-review".into())
             .spawn_scoped(scope, move || {
-                let answer = run(input, ui_presence, last_step);
+                let answer = run(input, ui_presence, last_step, gaps);
                 let _ = send.send((answer, REVIEW_DIAGNOSTIC.take()));
             })
             .map_err(|error| unavailable_os("ui_thread_spawn", error))?;
         let mut next_poll = checked_at + poll;
+        let mut previous = checked_at;
+        // Only periodic checks count as polls; the initial one starts their clock.
+        let mut summary = PresenceSummary::default();
+        let mut stale = None;
         let answer = loop {
             match receive.recv_timeout(next_poll.saturating_duration_since(Instant::now())) {
                 Ok((answer, diagnostic)) => {
@@ -656,15 +749,29 @@ fn show_review(
                 Err(mpsc::RecvTimeoutError::Disconnected) => break Err(unavailable("ui_thread_disconnected", 0)),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     let began = Instant::now();
-                    if !keep_open() || !presence.renew(began, Instant::now()) {
-                        presence.revoke();
+                    let open = keep_open();
+                    let ended = Instant::now();
+                    let renewed = open && presence.renew(began, ended);
+                    if renewed { gaps.confirmed(); } else { presence.revoke(); }
+                    let timing = PresencePoll::measure(next_poll, began, ended, previous, PRESENCE_CHECKS.take());
+                    summary.record(timing);
+                    if !renewed {
+                        if open { stale = Some(timing); }
                         break Err(invalidated("ui_presence_poll"));
                     }
+                    previous = began;
                     next_poll = began + poll;
                 }
             }
         };
-        worker.join().map_err(|_| unavailable_panic(UiStep::label(last_step.load(Ordering::Relaxed))))?;
+        let joined = worker.join();
+        summary.ui_gap_ms = gaps.all_ms.load(Ordering::Relaxed);
+        PRESENCE_SUMMARY.set(Some(summary));
+        joined.map_err(|_| unavailable_panic(UiStep::label(last_step.load(Ordering::Relaxed))))?;
+        if let Some(timing) = stale {
+            let ui_gap_ms = gaps.since_confirmed_ms.load(Ordering::Relaxed);
+            REVIEW_DIAGNOSTIC.set(Some(ReviewDiagnostic::PresencePoll { timing, ui_gap_ms }));
+        }
         answer
     })
 }
@@ -696,7 +803,9 @@ impl ConfirmedPresence {
     }
 }
 
-fn run(input: WindowInput<'_>, presence: Arc<ConfirmedPresence>, last_step: &AtomicU8) -> Result<DialogDecision, DialogError> {
+fn run(
+    input: WindowInput<'_>, presence: Arc<ConfirmedPresence>, last_step: &AtomicU8, gaps: &UiLoopGaps,
+) -> Result<DialogDecision, DialogError> {
     let mut window = Window::build(&input, Arc::clone(&presence))?;
     let now = Instant::now();
     if window.state.outcome(now).is_some() {
@@ -709,9 +818,12 @@ fn run(input: WindowInput<'_>, presence: Arc<ConfirmedPresence>, last_step: &Ato
 
     last_step.store(UiStep::Dispatch as u8, Ordering::Relaxed);
     write_diagnostic(StageDiagnostic::Loop);
+    let mut previous = None;
     loop {
         let now = Instant::now();
-        if let Some(outcome) = window.state.outcome(now) {
+        let outcome = window.state.outcome(now);
+        gaps.observe(previous.replace(now), now);
+        if let Some(outcome) = outcome {
             return outcome;
         }
         window.collect_art();
@@ -1201,6 +1313,16 @@ fn flat_frame(dc: HDC, rect: RECT, color: COLORREF) {
     unsafe { FrameRect(dc, &rect, flat_brush(dc, color)); }
 }
 
+fn body_focus_bands(body: RECT) -> [RECT; 4] {
+    let outer = inset(body, -BODY_FOCUS_WIDTH);
+    [
+        RECT { bottom: body.top, ..outer },
+        RECT { top: body.bottom, ..outer },
+        RECT { left: outer.left, right: body.left, ..body },
+        RECT { left: body.right, right: outer.right, ..body },
+    ]
+}
+
 struct Theme {
     palette: Palette,
     fonts: Fonts,
@@ -1209,6 +1331,7 @@ struct Theme {
     secondary: RefCell<Vec<HWND>>,
     notices: Cell<[HWND; 2]>,
     body: Cell<HWND>,
+    body_focus: Cell<bool>,
     pictures: OnceCell<Pictures>,
     face: Cell<Face>,
     ui_session: Option<GdiPlus>,
@@ -1229,6 +1352,17 @@ impl Theme {
         if let Some(band) = self.layout.get().and_then(|layout| layout.band) {
             // SAFETY: the UI thread owns the live parent HWND and the update copies the band rectangle.
             unsafe { InvalidateRect(hwnd, &band, 0); }
+        }
+    }
+
+    fn invalidate_body_focus(&self, hwnd: HWND) {
+        if let Some(body) = self.layout.get().and_then(|layout| layout.body) {
+            // The parent has no WS_CLIPCHILDREN. Keep the edit's interior out
+            // of its update region; otherwise the parent could paint over it.
+            for band in body_focus_bands(body) {
+                // SAFETY: the owning UI thread has the live parent HWND and Win32 copies each rectangle.
+                unsafe { InvalidateRect(hwnd, &band, 0); }
+            }
         }
     }
 
@@ -1282,7 +1416,17 @@ impl Theme {
 
         if intersects(dirty, layout.card) {
             self.paint_header(&saved, layout.header);
-            if let Some(body) = layout.body { flat_frame(dc, inset(body, -1), color(0x2E7099)); }
+            if let Some(body) = layout.body {
+                if self.body_focus.get() {
+                    for (offset, shade) in [(-1, ACCENT), (-2, ACCENT),
+                        (-3, BODY_GLOW_MIDDLE), (-BODY_FOCUS_WIDTH, BODY_GLOW_OUTER)]
+                    {
+                        flat_frame(dc, inset(body, offset), shade);
+                    }
+                } else {
+                    flat_frame(dc, inset(body, -1), BODY_FRAME);
+                }
+            }
             for (notice, background, bar) in [
                 (layout.notices[0], CAUTION, ACCENT),
                 (layout.notices[1], INFORMATION, color(0x1E88FF)),
@@ -1788,6 +1932,19 @@ impl State {
     fn handle_drawing(&self, hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         let theme = self.theme.as_ref()?;
         match message {
+            WM_COMMAND => {
+                if lparam != 0 && lparam as HWND == theme.body.get() {
+                    let focused = match u32::from((wparam >> 16) as u16) {
+                        EN_SETFOCUS => Some(true),
+                        EN_KILLFOCUS => Some(false),
+                        _ => None,
+                    };
+                    if focused.is_some_and(|focused| theme.body_focus.replace(focused) != focused) {
+                        theme.invalidate_body_focus(hwnd);
+                    }
+                }
+                None // Leave all WM_COMMAND messages on the existing button path.
+            }
             WM_ERASEBKGND if wparam != 0 => Some(1), // WM_PAINT fills the dirty parent area in one pass.
             WM_PAINT => {
                 theme.paint(hwnd, self);
@@ -2135,7 +2292,8 @@ impl Window {
             theme: Some(Theme {
                 palette, fonts: Fonts::new(hwnd, stock), words: input.display.header,
                 layout: Cell::default(), secondary: RefCell::default(), notices: Cell::default(),
-                body: Cell::default(), pictures: OnceCell::new(), face: Cell::default(), ui_session: GdiPlus::start(),
+                body: Cell::default(), body_focus: Cell::default(), pictures: OnceCell::new(),
+                face: Cell::default(), ui_session: GdiPlus::start(),
             }),
             ..State::default()
         });

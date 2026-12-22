@@ -33,7 +33,7 @@ Screen control is limited to one app you name by its package family name (`tunne
 - Password fields, disabled buttons and points hidden by another window are refused, even after approval.
 - The Approve button in the review window accepts only real mouse or keyboard input from you. Nothing in the program can press it for you.
 
-Verified on the author's PC (December 2026), from ChatGPT through the tunnel, with one app: opening its settings, scrolling, pressing a search button, entering text into a search box, and clicking the app while it was behind another window. Not yet verified: other apps, other monitors, 125% or 150% display scaling, and scrolling or text entry while the app is behind another window. Some apps save as soon as text is entered.
+Verified on the author's PC (December 2026), from ChatGPT through the tunnel, with one app: opening its settings, scrolling, pressing a search button, and entering text into a search box, at 100%, 125% and 150% display scaling. At 100%, clicking, scrolling and text entry also worked while the app was behind another window. In a test VM, text entry and a menu click also worked in Windows Notepad; scrolling its text is not supported, because scrolling only works by bringing a hidden list item into view. Not yet verified: other apps, other monitors and 175% scaling. Some apps save as soon as text is entered.
 
 From dots, on the same PC, searching in that app's settings worked (click and text entry). Talking through the app's chat box did not: the text shown in that box keeps changing, so the request stops. Boxes whose text changes on their own are not supported yet.
 
